@@ -59,7 +59,21 @@ jobs:
       - name: 创建必要目录
         run: |
           mkdir -p data logs reports
-      
+
+      - name: 动态选股（更新本次自选股列表）
+        if: github.event.inputs.mode != 'market-only'
+        env:
+          TZ: Asia/Shanghai
+        run: |
+          PICK_ARGS="--dry-run --codes-file data/picked_stocks.txt"
+          if [ "${{ github.event.inputs.force_run }}" = "true" ]; then
+            PICK_ARGS="$PICK_ARGS --force"
+          fi
+          if ! python scripts/update_stock_list.py $PICK_ARGS; then
+            echo "⚠️ 动态选股失败，将回退使用仓库配置的 STOCK_LIST"
+            rm -f data/picked_stocks.txt
+          fi
+
       - name: 执行股票分析
         env:
           # ==========================================
@@ -464,10 +478,14 @@ jobs:
           
         run: |
           # 解析自选股配置：
-          # 1. Repository/Environment secrets 或 Repository variables（STOCK_LIST_CONFIG）
-          # 2. 同名 Environment variables 注入的 runner 环境变量（STOCK_LIST）
-          # 3. 最小默认值
-          if [ -n "${STOCK_LIST_CONFIG:-}" ]; then
+          # 1. 本次动态选股结果（data/picked_stocks.txt）
+          # 2. Repository/Environment secrets 或 Repository variables（STOCK_LIST_CONFIG）
+          # 3. 同名 Environment variables 注入的 runner 环境变量（STOCK_LIST）
+          # 4. 最小默认值
+          if [ -s "data/picked_stocks.txt" ]; then
+            export STOCK_LIST="$(cat data/picked_stocks.txt)"
+            echo "📈 已使用动态选股结果覆盖 STOCK_LIST"
+          elif [ -n "${STOCK_LIST_CONFIG:-}" ]; then
             export STOCK_LIST="$STOCK_LIST_CONFIG"
           elif [ -z "${STOCK_LIST:-}" ]; then
             export STOCK_LIST="600519"
