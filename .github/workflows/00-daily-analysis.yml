@@ -1,7 +1,10 @@
 name: 每日股票分析
 
 on:
-  # 定时触发已交由本地自动化脚本在更新 STOCK_LIST 后主动 workflow_dispatch 触发，避免重复运行
+  # 定时触发 - 每天北京时间 07:17 (UTC 23:17，避开整点拥堵)
+  schedule:
+    - cron: '17 23 * * *'     # 每天，UTC 23:17 = 北京时间 07:17
+
   # 手动 / 外部调度触发
   workflow_dispatch:
     inputs:
