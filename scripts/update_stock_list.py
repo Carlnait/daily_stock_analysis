@@ -17,17 +17,14 @@ from typing import Any, Callable, Dict, List, Optional
 
 REPO = "Carlnait/daily_stock_analysis"
 WORKFLOW_FILE = "00-daily-analysis.yml"
-EASTMONEY_CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
 SINA_HQ_NODE_URL = (
     "https://vip.stock.finance.sina.com.cn/quotes_service/api/"
     "json_v2.php/Market_Center.getHQNodeData"
 )
-SH_SZ_FS = "m:1+t:2,m:1+t:23,m:0+t:6,m:0+t:80"
 SH_SZ_PREFIXES = ("60", "68", "00", "30")
 
 DEFAULT_MAX_PRICE = 30.0
 DEFAULT_TOP_N = 10
-DEFAULT_FETCH_LIMIT = 500
 SINA_MAX_PAGES = 6
 
 logging.basicConfig(
@@ -133,55 +130,6 @@ def _curl_get_text(url: str, referer: str, timeout: int = 20) -> str:
         except UnicodeDecodeError:
             continue
     return proc.stdout.decode("utf-8", errors="replace")
-
-
-def fetch_candidates_via_curl(
-    max_price: float,
-    fetch_limit: int = DEFAULT_FETCH_LIMIT,
-) -> List[Dict[str, Any]]:
-    """Fetch top-gaining Shanghai & Shenzhen A-shares under max_price using Eastmoney."""
-    query = (
-        f"pn=1&pz={fetch_limit}&po=1&np=1"
-        "&ut=bd1d9ddb04089700cf9c27f6f7426281"
-        "&fltt=2&invt=2&fid=f3"
-        f"&fs={SH_SZ_FS}"
-        "&fields=f12,f14,f3,f2,f100"
-    )
-    url = f"{EASTMONEY_CLIST_URL}?{query}"
-
-    last_err = ""
-    for attempt in range(1, 4):
-        try:
-            raw_text = _curl_get_text(url, referer="https://quote.eastmoney.com/")
-            payload = json.loads(raw_text)
-        except Exception as exc:
-            last_err = str(exc)
-            logger.warning("Eastmoney attempt %d failed: %s", attempt, last_err)
-            continue
-
-        diff = (payload.get("data") or {}).get("diff") or []
-        if not diff:
-            last_err = "empty diff list"
-            logger.warning("Eastmoney attempt %d returned empty data", attempt)
-            continue
-
-        candidates: List[Dict[str, Any]] = []
-        for row in diff:
-            item = _build_candidate(
-                raw_code=row.get("f12"),
-                name=row.get("f14"),
-                raw_price=row.get("f2"),
-                raw_change=row.get("f3"),
-                max_price=max_price,
-                industry=row.get("f100"),
-            )
-            if item is not None:
-                candidates.append(item)
-
-        candidates.sort(key=lambda item: item["change"], reverse=True)
-        return candidates
-
-    raise RuntimeError(f"Failed to fetch Eastmoney gainers after 3 attempts: {last_err}")
 
 
 def fetch_candidates_via_sina_api(
@@ -311,21 +259,19 @@ def enrich_industries_via_baostock(candidates: List[Dict[str, Any]]) -> None:
 
 
 def fetch_candidates(max_price: float) -> List[Dict[str, Any]]:
-    """Fetch candidates using Eastmoney first, then free Sina fallbacks."""
-    sources: List[tuple[str, Callable[[float], List[Dict[str, Any]]], bool]] = [
-        ("Eastmoney", fetch_candidates_via_curl, False),
-        ("Sina JSON API", fetch_candidates_via_sina_api, True),
-        ("AkShare Sina", fetch_candidates_via_akshare_sina, True),
+    """Fetch candidates using free Sina Finance sources with Baostock industry enrichment."""
+    sources: List[tuple[str, Callable[[float], List[Dict[str, Any]]]]] = [
+        ("Sina JSON API", fetch_candidates_via_sina_api),
+        ("AkShare Sina", fetch_candidates_via_akshare_sina),
     ]
 
     errors: List[str] = []
-    for source_name, fetcher, needs_industry in sources:
+    for source_name, fetcher in sources:
         try:
             candidates = fetcher(max_price)
             if not candidates:
                 raise RuntimeError("no matching candidates")
-            if needs_industry:
-                enrich_industries_via_baostock(candidates[:100])
+            enrich_industries_via_baostock(candidates[:100])
             logger.info("Fetched %d candidates via %s", len(candidates), source_name)
             return candidates
         except Exception as exc:
