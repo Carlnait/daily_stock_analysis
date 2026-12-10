@@ -25,13 +25,17 @@ Usage::
 """
 
 import copy
+import hashlib
 import logging
 import math
+from pathlib import Path
 import threading
 from dataclasses import dataclass
 from typing import List, Optional
 
+from src.agent.skills.base import render_skill_instructions
 from src.config import AGENT_MAX_STEPS_DEFAULT
+from src.report_language import normalize_report_language
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +61,8 @@ _SENTINEL = object()
 # Track which custom_dir the prototype was built with so we can invalidate
 # the cache if AGENT_SKILL_DIR changes at runtime (e.g. via config reload).
 _SKILL_MANAGER_CUSTOM_DIR: object = _SENTINEL
+_SKILL_MANAGER_CUSTOM_SIGNATURE: object = _SENTINEL
+_skill_manager_lock = threading.Lock()
 
 # Guards the module-level ToolRegistry cache against concurrent rebuild/reset.
 # ``get_tool_registry`` builds the registry *outside* this lock (see below) and
@@ -451,6 +457,44 @@ def get_tool_registry(config=None):
     return registry
 
 
+def _custom_skill_dir_signature(directory) -> Optional[tuple]:
+    """Return a content/mtime signature for custom skill files in *directory*.
+
+    Filesystem errors (e.g. ``PermissionError`` on an unreadable mount under
+    Python 3.11) degrade to a sentinel tuple instead of aborting built-in
+    skill resolution.
+    """
+    if not directory:
+        return None
+    path = Path(directory)
+    try:
+        if not path.is_dir():
+            return ("missing", str(path))
+        files = (
+            sorted(path.glob("*.yaml"))
+            + sorted(path.glob("*.yml"))
+            + sorted(path.rglob("SKILL.md"))
+        )
+    except OSError as exc:
+        logger.warning(
+            "[AgentFactory] Failed to scan custom skill directory %s: %s",
+            path,
+            exc,
+        )
+        return ("unreadable", str(path), type(exc).__name__)
+
+    signature = []
+    for filepath in files:
+        try:
+            stat = filepath.stat()
+            rel = str(filepath.relative_to(path))
+            digest = hashlib.sha256(filepath.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        signature.append((rel, stat.st_mtime_ns, stat.st_size, digest))
+    return tuple(signature)
+
+
 def get_skill_manager(config=None):
     """Return a deepcopy-clone of the cached SkillManager prototype.
 
@@ -459,24 +503,30 @@ def get_skill_manager(config=None):
     YAML files.  Each clone is independent so ``.activate()`` calls do not
     bleed between requests.
 
-    Cache invalidation: if ``config.agent_skill_dir`` changes at runtime
-    (e.g. via the web settings reload), the prototype is rebuilt automatically.
+    Cache invalidation: if ``config.agent_skill_dir`` changes or files inside
+    the custom skill directory are added, edited, or deleted at runtime, the
+    prototype is rebuilt automatically and published atomically under
+    ``_skill_manager_lock``.
     """
-    global _SKILL_MANAGER_PROTOTYPE, _SKILL_MANAGER_CUSTOM_DIR
+    global _SKILL_MANAGER_PROTOTYPE, _SKILL_MANAGER_CUSTOM_DIR, _SKILL_MANAGER_CUSTOM_SIGNATURE
 
     if config is None:
         from src.config import get_config
         config = get_config()
 
-    current_custom_dir = getattr(config, "agent_skill_dir", None)
-    if _SKILL_MANAGER_PROTOTYPE is not None and current_custom_dir == _SKILL_MANAGER_CUSTOM_DIR:
-        return copy.deepcopy(_SKILL_MANAGER_PROTOTYPE)
+    raw_custom_dir = getattr(config, "agent_skill_dir", None)
+    current_custom_dir = raw_custom_dir if isinstance(raw_custom_dir, (str, Path)) else None
+    current_custom_signature = _custom_skill_dir_signature(current_custom_dir)
+
+    with _skill_manager_lock:
+        if (
+            _SKILL_MANAGER_PROTOTYPE is not None
+            and current_custom_dir == _SKILL_MANAGER_CUSTOM_DIR
+            and current_custom_signature == _SKILL_MANAGER_CUSTOM_SIGNATURE
+        ):
+            return copy.deepcopy(_SKILL_MANAGER_PROTOTYPE)
 
     from src.agent.skills.base import SkillManager
-
-    if _SKILL_MANAGER_PROTOTYPE is not None:
-        logger.info("[AgentFactory] SkillManager prototype invalidated (agent_skill_dir changed: %r -> %r)",
-                    _SKILL_MANAGER_CUSTOM_DIR, current_custom_dir)
 
     skill_manager = SkillManager()
     skill_manager.load_builtin_skills()
@@ -487,10 +537,24 @@ def get_skill_manager(config=None):
         except Exception as exc:
             logger.warning("[AgentFactory] Failed to load custom skills from %s: %s", current_custom_dir, exc)
 
-    _SKILL_MANAGER_PROTOTYPE = skill_manager
-    _SKILL_MANAGER_CUSTOM_DIR = current_custom_dir
+    post_build_signature = _custom_skill_dir_signature(current_custom_dir)
+    invalidated = False
+    previous_dir = None
+    with _skill_manager_lock:
+        if post_build_signature == current_custom_signature:
+            invalidated = _SKILL_MANAGER_PROTOTYPE is not None
+            previous_dir = _SKILL_MANAGER_CUSTOM_DIR
+            _SKILL_MANAGER_PROTOTYPE = skill_manager
+            _SKILL_MANAGER_CUSTOM_DIR = current_custom_dir
+            _SKILL_MANAGER_CUSTOM_SIGNATURE = current_custom_signature
+    if invalidated:
+        logger.info(
+            "[AgentFactory] SkillManager prototype invalidated (agent_skill_dir=%r -> %r)",
+            previous_dir,
+            current_custom_dir,
+        )
     logger.info("[AgentFactory] SkillManager prototype cached (%d skills)", len(skill_manager._skills))
-    return copy.deepcopy(_SKILL_MANAGER_PROTOTYPE)
+    return copy.deepcopy(skill_manager)
 
 
 def resolve_skill_prompt_state(config=None, skills: Optional[List[str]] = None) -> SkillPromptState:
@@ -534,13 +598,14 @@ def resolve_skill_prompt_state(config=None, skills: Optional[List[str]] = None) 
 
     skill_manager.activate(skills_to_activate)
     logger.info("[AgentFactory] Activated skills: %s", skills_to_activate)
+    report_language = normalize_report_language(getattr(config, "report_language", "zh"))
 
     return SkillPromptState(
         skill_manager=skill_manager,
         skills_to_activate=skills_to_activate,
         explicit_skill_selection=explicit_skill_selection,
         use_legacy_default_prompt=use_legacy_default_prompt,
-        skill_instructions=skill_manager.get_skill_instructions(),
+        skill_instructions=render_skill_instructions(skill_manager, report_language),
         default_skill_policy=get_default_trading_skill_policy(
             explicit_skill_selection=not use_legacy_default_prompt,
         ),
@@ -599,6 +664,7 @@ def build_agent_executor(config=None, skills: Optional[List[str]] = None):
             llm_adapter,
             skill_manager,
             technical_skill_policy=prompt_state.technical_skill_policy,
+            skill_instructions=prompt_state.skill_instructions,
         )
 
     from src.agent.executor import AgentExecutor
@@ -622,6 +688,7 @@ def build_agent_executor(config=None, skills: Optional[List[str]] = None):
             0,
             field_name="agent_orchestrator_timeout_s",
         ),
+        skill_manager=skill_manager,
     )
 
 
@@ -670,10 +737,19 @@ def build_agent_chat_executor(config=None, skills: Optional[List[str]] = None):
             0,
             field_name="agent_orchestrator_timeout_s",
         ),
+        skill_manager=prompt_state.skill_manager,
     )
 
 
-def _build_orchestrator(config, registry, llm_adapter, skill_manager, *, technical_skill_policy: str = ""):
+def _build_orchestrator(
+    config,
+    registry,
+    llm_adapter,
+    skill_manager,
+    *,
+    technical_skill_policy: str = "",
+    skill_instructions: Optional[str] = None,
+):
     """Build and return an :class:`AgentOrchestrator` (multi-agent mode).
 
     The orchestrator presents the same ``run()`` / ``chat()`` interface as
@@ -683,11 +759,19 @@ def _build_orchestrator(config, registry, llm_adapter, skill_manager, *, technic
 
     mode = getattr(config, "agent_orchestrator_mode", "standard")
     logger.info("[AgentFactory] Building AgentOrchestrator (mode=%s)", mode)
+    resolved_instructions = (
+        skill_instructions
+        if skill_instructions is not None
+        else render_skill_instructions(
+            skill_manager,
+            normalize_report_language(getattr(config, "report_language", "zh")),
+        )
+    )
 
     return AgentOrchestrator(
         tool_registry=registry,
         llm_adapter=llm_adapter,
-        skill_instructions=skill_manager.get_skill_instructions(),
+        skill_instructions=resolved_instructions,
         technical_skill_policy=technical_skill_policy,
         max_steps=_coerce_config_int(
             getattr(config, "agent_max_steps", AGENT_MAX_STEPS_DEFAULT),

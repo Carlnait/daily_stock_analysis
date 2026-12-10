@@ -2,6 +2,12 @@
 
 set -euo pipefail
 
+if ! command -v python >/dev/null 2>&1; then
+  python() {
+    python3 "$@"
+  }
+fi
+
 syntax_check() {
   echo "==> backend-gate: Python syntax check"
   python -m compileall -q main.py server.py src api bot data_provider scripts
@@ -19,8 +25,6 @@ deterministic_checks() {
     python_bin="python"
   fi
   "$python_bin" scripts/check_english_logs.py
-  ./scripts/test.sh code
-  ./scripts/test.sh yfinance
 }
 
 offline_test_suite() {

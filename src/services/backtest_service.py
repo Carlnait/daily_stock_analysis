@@ -61,7 +61,16 @@ class BacktestService:
         if analysis_date_from and analysis_date_to and analysis_date_from > analysis_date_to:
             raise ValueError("analysis_date_from cannot be after analysis_date_to")
 
-        query_code = self._normalize_code(code)
+        code_identity = (
+            resolve_daily_stock_identity(str(code).strip()) if code else None
+        )
+        if code and code_identity is None:
+            raise ValueError(f"非法股票代码格式: {code}")
+        query_code = code_identity.normalized_code if code_identity is not None else None
+        query_market = code_identity.market if code_identity is not None else None
+        query_code_candidates = (
+            list(code_identity.code_candidates) if code_identity is not None else None
+        )
         diagnostic_code = self._normalize_code_for_display(code)
 
         if eval_window_days is None:
@@ -75,7 +84,7 @@ class BacktestService:
         if min_age_days is None:
             min_age_days = getattr(config, "backtest_min_age_days", 14)
 
-        engine_version = getattr(config, "backtest_engine_version", "v1.1")
+        engine_version = getattr(config, "backtest_engine_version", "v1.2")
         neutral_band_pct = float(getattr(config, "backtest_neutral_band_pct", 2.0))
 
         eval_config = EvaluationConfig(
@@ -256,15 +265,9 @@ class BacktestService:
         if results_to_save:
             saved = self.repo.save_results_batch(results_to_save, replace_existing=force)
 
-        if saved:
-            self._recompute_summaries(
-                touched_codes=sorted(touched_codes),
-                eval_window_days=int(eval_window_days),
-                engine_version=str(engine_version),
-            )
-
         has_matching_analysis = False
         aligned_existing_result_dates = 0
+        aligned_codes: set[str] = set()
         has_analysis_date_filter = analysis_date_from is not None or analysis_date_to is not None
         if not force and has_analysis_date_filter:
             aligned_existing_result_dates = self.repo.align_existing_result_dates(
@@ -274,6 +277,17 @@ class BacktestService:
                 engine_version=str(engine_version),
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
+                aligned_codes_out=aligned_codes,
+            )
+
+        if saved or aligned_existing_result_dates:
+            summary_codes = set(touched_codes) | aligned_codes
+            if aligned_existing_result_dates and query_code:
+                summary_codes.add(query_code)
+            self._recompute_summaries(
+                touched_codes=sorted(summary_codes),
+                eval_window_days=int(eval_window_days),
+                engine_version=str(engine_version),
             )
         if not force and processed == 0:
             has_matching_analysis = self._has_matching_analysis_for_run(
@@ -301,6 +315,17 @@ class BacktestService:
             aligned_existing_result_dates=aligned_existing_result_dates,
         )
 
+        self._run_sidecar_outcome_evaluations(
+            code=query_code,
+            code_candidates=query_code_candidates,
+            market=query_market,
+            force=force,
+            limit=limit_int,
+            min_age_days=int(min_age_days),
+            analysis_date_from=analysis_date_from,
+            analysis_date_to=analysis_date_to,
+        )
+
         return {
             "processed": processed,
             "saved": saved,
@@ -311,6 +336,97 @@ class BacktestService:
             "message": diagnostics.get("message"),
             "diagnostics": diagnostics,
         }
+
+    def _run_sidecar_outcome_evaluations(
+        self,
+        *,
+        code: Optional[str],
+        code_candidates: Optional[List[str]] = None,
+        market: Optional[str] = None,
+        force: bool,
+        limit: int,
+        min_age_days: Optional[int] = None,
+        analysis_date_from: Optional[date] = None,
+        analysis_date_to: Optional[date] = None,
+    ) -> None:
+        """Best-effort closed-loop evaluation for skill opinions and decision signals."""
+        if limit <= 0:
+            return
+        bounded_limit = min(max(1, int(limit)), 500)
+
+        try:
+            from src.services.skill_opinion_outcome_service import SkillOpinionOutcomeService
+
+            skill_kwargs: Dict[str, Any] = {
+                "stock_code": code,
+                "limit": bounded_limit,
+            }
+            if code_candidates:
+                skill_kwargs["stock_codes"] = list(code_candidates)
+            if market:
+                skill_kwargs["market"] = market
+            if min_age_days is not None:
+                skill_kwargs["min_age_days"] = int(min_age_days)
+            if analysis_date_from is not None:
+                skill_kwargs["analysis_date_from"] = analysis_date_from
+            if analysis_date_to is not None:
+                skill_kwargs["analysis_date_to"] = analysis_date_to
+
+            skill_stats = SkillOpinionOutcomeService(db_manager=self.db).run_outcomes(
+                **skill_kwargs
+            )
+            if isinstance(skill_stats, dict) and (
+                skill_stats.get("created", 0) or skill_stats.get("updated", 0)
+            ):
+                logger.info(
+                    "Skill opinion outcomes evaluated: processed=%s created=%s updated=%s failed=%s",
+                    skill_stats.get("processed_keys"),
+                    skill_stats.get("created"),
+                    skill_stats.get("updated"),
+                    skill_stats.get("failed"),
+                )
+        except Exception as exc:
+            logger.warning(
+                "Skill opinion outcome evaluation skipped during backtest: %s",
+                exc,
+                exc_info=True,
+            )
+
+        try:
+            from src.services.decision_signal_outcome_service import DecisionSignalOutcomeService
+
+            signal_kwargs: Dict[str, Any] = {
+                "stock_code": code,
+                "market": market,
+                "force": force,
+                "limit": bounded_limit,
+            }
+            if code_candidates:
+                signal_kwargs["stock_codes"] = list(code_candidates)
+            if min_age_days is not None:
+                signal_kwargs["min_age_days"] = int(min_age_days)
+            if analysis_date_from is not None:
+                signal_kwargs["analysis_date_from"] = analysis_date_from
+            if analysis_date_to is not None:
+                signal_kwargs["analysis_date_to"] = analysis_date_to
+
+            signal_stats = DecisionSignalOutcomeService(db_manager=self.db).run_outcomes(
+                **signal_kwargs
+            )
+            if isinstance(signal_stats, dict) and signal_stats.get("evaluated", 0):
+                logger.info(
+                    "Decision signal outcomes evaluated: evaluated=%s created=%s updated=%s skipped=%s",
+                    signal_stats.get("evaluated"),
+                    signal_stats.get("created"),
+                    signal_stats.get("updated"),
+                    signal_stats.get("skipped"),
+                )
+        except Exception as exc:
+            logger.warning(
+                "Decision signal outcome evaluation skipped during backtest: %s",
+                exc,
+                exc_info=True,
+            )
 
     def _get_run_candidates(
         self,
@@ -556,7 +672,7 @@ class BacktestService:
         analysis_target: Optional[AnalysisTarget] = None,
     ) -> Dict[str, Any]:
         config = get_config()
-        engine_version = str(getattr(config, "backtest_engine_version", "v1.1"))
+        engine_version = str(getattr(config, "backtest_engine_version", "v1.2"))
         code, identity_kwargs = self._read_identity(
             code, analysis_target, analysis_date_from=analysis_date_from,
             analysis_date_to=analysis_date_to, analysis_phase=analysis_phase,
@@ -623,7 +739,7 @@ class BacktestService:
         analysis_target: Optional[AnalysisTarget] = None,
     ) -> Optional[Dict[str, Any]]:
         config = get_config()
-        engine_version = str(getattr(config, "backtest_engine_version", "v1.1"))
+        engine_version = str(getattr(config, "backtest_engine_version", "v1.2"))
         if analysis_target is not None and scope != "stock":
             raise ValueError("Validated backtest identity requires stock scope")
         code, identity_kwargs = self._read_identity(
@@ -1057,6 +1173,9 @@ class BacktestService:
 
     @staticmethod
     def _summary_to_dict(row: BacktestSummary) -> Dict[str, Any]:
+        advice_breakdown = json.loads(row.advice_breakdown_json) if row.advice_breakdown_json else {}
+        diagnostics = json.loads(row.diagnostics_json) if row.diagnostics_json else {}
+        quant_metrics = diagnostics.get("quant_metrics") if isinstance(diagnostics, dict) else None
         return {
             "scope": row.scope,
             "code": None if row.code == OVERALL_SENTINEL_CODE else row.code,
@@ -1080,8 +1199,9 @@ class BacktestService:
             "take_profit_trigger_rate": row.take_profit_trigger_rate,
             "ambiguous_rate": row.ambiguous_rate,
             "avg_days_to_first_hit": row.avg_days_to_first_hit,
-            "advice_breakdown": json.loads(row.advice_breakdown_json) if row.advice_breakdown_json else {},
-            "diagnostics": json.loads(row.diagnostics_json) if row.diagnostics_json else {},
+            "advice_breakdown": advice_breakdown if isinstance(advice_breakdown, dict) else {},
+            "diagnostics": diagnostics if isinstance(diagnostics, dict) else {},
+            "quant_metrics": quant_metrics if isinstance(quant_metrics, dict) else None,
         }
 
     @staticmethod

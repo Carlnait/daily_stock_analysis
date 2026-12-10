@@ -12,9 +12,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 _ENV_BEFORE_MAIN_IMPORT = dict(os.environ)
 import main
@@ -247,6 +244,78 @@ class MainScheduleModeTestCase(unittest.TestCase):
         # 市场未知的非指数 code（XYZ123）继续 fail-open 保留。
         self.assertEqual(filtered_codes, ["AAPL", "XYZ123"])
         self.assertIsNone(effective_region)
+        self.assertFalse(should_skip_all)
+
+    def test_compute_trading_day_filter_drops_prefixed_a_share_codes_on_cn_holiday(self) -> None:
+        """STOCK_LIST keeps ``600519.SH`` / ``SH600519`` / ``sz000001`` as typed;
+        they are A-shares and must be dropped on a CN holiday like bare codes."""
+        args = self._make_args()
+        config = self._make_config(
+            trading_day_check_enabled=True,
+            market_review_enabled=False,
+            database_path=str(Path(self.temp_dir.name) / "stock_analysis.db"),
+        )
+
+        stock_codes = ["600519", "SH600519", "600519.SH", "sz000001", "000001.SZ", "BJ920748", "AAPL"]
+
+        with patch("src.core.trading_calendar.get_open_markets_today", return_value={"us"}):
+            filtered_codes, _, should_skip_all = main._compute_trading_day_filter(
+                config,
+                args,
+                stock_codes,
+            )
+            cn_only_codes, _, cn_only_skip_all = main._compute_trading_day_filter(
+                config,
+                args,
+                ["600519.SH", "000001.SZ"],
+            )
+
+        self.assertEqual(filtered_codes, ["AAPL"])
+        self.assertFalse(should_skip_all)
+        self.assertEqual(cn_only_codes, [])
+        self.assertTrue(cn_only_skip_all)
+
+    def test_compute_trading_day_filter_keeps_invalid_exchange_markers(self) -> None:
+        """Invalid markers (00700.SH, 600519.BJ) are rejected by the strict
+        parser; they stay fail-open instead of being read as HK/CN codes, so
+        a holiday cannot hide the configuration error."""
+        args = self._make_args()
+        config = self._make_config(
+            trading_day_check_enabled=True,
+            market_review_enabled=False,
+            database_path=str(Path(self.temp_dir.name) / "stock_analysis.db"),
+        )
+
+        with patch("src.core.trading_calendar.get_open_markets_today", return_value={"us"}):
+            filtered_codes, _, should_skip_all = main._compute_trading_day_filter(
+                config,
+                args,
+                ["00700.SH", "600519.BJ"],
+            )
+
+        self.assertEqual(filtered_codes, ["00700.SH", "600519.BJ"])
+        self.assertFalse(should_skip_all)
+
+    def test_compute_trading_day_filter_keeps_invalid_dotless_exchange_prefixes(self) -> None:
+        """Dotless invalid prefixes (SH00700, BJ600519, SZ00700) fall back to
+        STOCK with an explicit exchange in the parser, but normalize_code
+        rejects them; they must stay fail-open on a CN holiday, while
+        registered indices keep following the CN calendar."""
+        args = self._make_args()
+        config = self._make_config(
+            trading_day_check_enabled=True,
+            market_review_enabled=False,
+            database_path=str(Path(self.temp_dir.name) / "stock_analysis.db"),
+        )
+
+        with patch("src.core.trading_calendar.get_open_markets_today", return_value={"hk", "us"}):
+            filtered_codes, _, should_skip_all = main._compute_trading_day_filter(
+                config,
+                args,
+                ["SH00700", "BJ600519", "SZ00700", "SH600519", "sh000016"],
+            )
+
+        self.assertEqual(filtered_codes, ["SH00700", "BJ600519", "SZ00700"])
         self.assertFalse(should_skip_all)
 
     def test_public_webui_bind_warns_when_auth_is_disabled(self) -> None:
@@ -1448,7 +1517,8 @@ class MainScheduleModeTestCase(unittest.TestCase):
         run_with_lock.assert_called_once_with(config, args, None, None)
         start_bots.assert_called_once_with(config)
         exception_log.assert_any_call(
-            "Futu portfolio import failed, Web/API server continues running: %s",
+            "%s portfolio import failed, Web/API server continues running: %s",
+            "Futu",
             error,
         )
 
@@ -1651,7 +1721,10 @@ class MainScheduleModeTestCase(unittest.TestCase):
         def fake_reload_env() -> None:
             call_order.append("reload_env")
 
-        def fake_reset_instance() -> None:
+        reset_kwargs = []
+
+        def fake_reset_instance(*, preserve_bootstrap_process_env: bool = False) -> None:
+            reset_kwargs.append(preserve_bootstrap_process_env)
             call_order.append("reset_instance")
 
         def fake_get_config():
@@ -1672,6 +1745,7 @@ class MainScheduleModeTestCase(unittest.TestCase):
 
         self.assertIs(reloaded_config, runtime_config)
         self.assertEqual(call_order, ["reload_env", "reset_instance", "get_config"])
+        self.assertEqual(reset_kwargs, [True])
 
     def test_schedule_time_provider_propagates_config_read_failures(self) -> None:
         with patch.object(

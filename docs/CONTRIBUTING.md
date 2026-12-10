@@ -45,6 +45,18 @@ cp .env.example .env
 
 用 PR 标题描述合入后发生的变化，在正文写清谁受益、哪些入口受影响，以及如何验证。Web、桌面端或报告有展示变化时，附上对应页面或报告的截图。发布说明按合入 PR 的标题和标签自动汇总，维护者确认分类并归档，贡献者无需手写 `docs/CHANGELOG.md`。
 
+### AI 辅助与真人核验规范
+
+参考 Ghostty、LLVM、curl、Rust 等主流开源社区实践，本项目对 AI 辅助贡献坚持 **「欢迎辅助、真人负责、轻量不折腾」**：
+
+- **必须由真人读懂并把关**：允许使用 AI 辅助写代码或补测试，但提交者必须**逐行阅读并理解全部 `git diff`**、亲自核验关键路径，能够脱离 AI 独立解释改动并对代码正确性与后续维护负责。
+- **不给认真贡献者增加负担**：不强制撰写长篇 AI 披露报告，不要求在 commit 中加 AI trailer（也请勿添加 AI `Co-Authored-By`），不设机械化的 PR 正文格式阻断 CI；按 PR 模板勾选 AI 声明与真人核验项即可。
+- **以下情况维护者可直接关闭（不消耗深度评审带宽）**：
+  1. 未经真人审阅的纯 AI 自动 PR，或无人值守脚本/Agent 批量扫 Issue 连续提交的 PR；
+  2. 第三方商业服务推广、含 `utm_` 等引流链接，或未明确披露即向第三方外传用户数据的 PR；
+  3. 涉及外部券商结单/第三方格式解析等较大新功能，但缺乏真实脱敏样本或真实运行验证的 PR。
+- **先议后做**：新增外部数据源、搜索引擎、券商解析器、三方依赖或较大新功能，建议先开 Issue 对齐必要性与样本（避免白做功）；常规 Bug 修复、文档纠偏与小改进可直接提 PR。
+
 ### Commit 规范
 
 使用 [Conventional Commits](https://www.conventionalcommits.org/) 规范：
@@ -83,11 +95,13 @@ docs: 更新 README 部署说明
 
 | 检查项 | 说明 | 必须通过 |
 |--------|------|:--------:|
-| backend-gate | `scripts/ci_gate.sh`（py_compile + flake8 严重错误 + 本地核心脚本 + offline pytest） | ✅ |
+| backend-gate | `scripts/ci_gate.sh`（py_compile + flake8 严重错误 + 英文日志检查 + 离线 pytest（含代码识别和 YFinance 转换）） | ✅ |
 | docker-build | Docker 镜像构建与关键模块导入 smoke | ✅ |
 | web-gate | 按路径执行前端 lint、构建、测试与 Playwright 截图，产物名为 `web-ui-evidence-<head SHA>` | ✅（触发时） |
 | pr-review | 暂停 PR 自动触发，仅保留维护者通过 `workflow_dispatch` 按 PR 编号手动运行；通过 GitHub API 读取 PR 元数据和 diff，不检出或执行 fork PR 代码 | ❌（辅助项） |
 | network-smoke | 定时/手动执行 `pytest -m network` + `scripts/test.sh quick`（非阻断） | ❌（观测项） |
+
+`./scripts/test.sh code` 和 `./scripts/test.sh yfinance` 仍可单独运行，与离线 CI 使用同一套 pytest 用例；请先安装 `.github/requirements-ci.txt` 中的测试依赖。
 
 **本地运行检查：**
 
@@ -105,6 +119,10 @@ npm ci
 npm run lint
 npm run build
 ```
+
+### 版本发布
+
+发布工作流先将版本标签解析为完整提交 SHA，后端分片门禁、镜像和桌面构建使用同一个提交。公开镜像发布前，工作流检查当前运行的发布说明及 Windows、macOS 附件是否齐全且未过期。若发布附件过期，重新运行整个发布工作流以生成附件。
 
 ## 📋 产品演进原则与优先贡献方向
 

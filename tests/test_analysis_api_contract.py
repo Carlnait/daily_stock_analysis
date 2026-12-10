@@ -18,10 +18,6 @@ _MODULE_ENV_FILE = Path(_MODULE_TEMP_DIR.name) / ".env"
 _MODULE_ENV_FILE.write_text("STOCK_LIST=600519,000001\n", encoding="utf-8")
 os.environ["ENV_FILE"] = str(_MODULE_ENV_FILE)
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 try:
     from api.app import create_app
     from api.v1.endpoints import analysis as analysis_endpoint_module
@@ -458,6 +454,149 @@ class AnalysisApiContractTestCase(unittest.TestCase):
         self.assertEqual(task_queue.submit_background_task.call_args.kwargs["region"], "jp,kr")
         self.assertEqual(run_market_review.call_args.kwargs["override_region"], "jp,kr")
         self.assertEqual(config.market_review_region, "cn")
+
+    def test_market_review_status_endpoint_returns_live_stage_progress_and_message(self) -> None:
+        """Issue #2731: background market review forwards stage progress to task queue and GET /status exposes message."""
+        if (
+            trigger_market_review is None
+            or get_analysis_status is None
+            or analysis_endpoint_module is None
+        ):
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+
+        class CapturingExecutor:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def submit(self, fn, *args, **kwargs):
+                self.calls.append((fn, args, kwargs))
+                return Future()
+
+        original_queue_instance = AnalysisTaskQueue._instance
+        try:
+            AnalysisTaskQueue._instance = None
+            queue = AnalysisTaskQueue(max_workers=1)
+            executor = CapturingExecutor()
+            queue._executor = executor
+            sse_events: list[tuple[str, dict]] = []
+            queue._broadcast_event = lambda event_type, data: sse_events.append((event_type, data))
+
+            polled_snapshots: list[tuple[str, int | None, str | None]] = []
+
+            def _fake_run_market_review(**kwargs):
+                cb = kwargs.get("progress_callback")
+                self.assertTrue(callable(cb))
+                cb(20, "正在获取主要指数行情...")
+                snap1 = get_analysis_status(kwargs["query_id"])
+                polled_snapshots.append((snap1.status, snap1.progress, snap1.message))
+
+                cb(70, "正在调用大模型生成复盘报告（等待模型响应）...")
+                snap2 = get_analysis_status(kwargs["query_id"])
+                polled_snapshots.append((snap2.status, snap2.progress, snap2.message))
+
+                return SimpleNamespace(
+                    report="## 大盘复盘\n\n正文",
+                    market_review_payload={"kind": "market_review", "region": "cn", "sections": []},
+                )
+
+            request = analysis_endpoint_module.MarketReviewRequest(
+                send_notification=False,
+                region="cn",
+            )
+            config = Config(market_review_region="cn")
+
+            with patch.object(
+                analysis_endpoint_module,
+                "_try_acquire_market_review_lock",
+                return_value=object(),
+            ), patch.object(
+                analysis_endpoint_module,
+                "_build_market_review_runtime",
+                return_value=(MagicMock(), MagicMock(), MagicMock()),
+            ), patch(
+                "src.core.market_review.run_market_review",
+                side_effect=_fake_run_market_review,
+            ), patch(
+                "api.v1.endpoints.analysis.get_task_queue",
+                return_value=queue,
+            ), patch.object(
+                analysis_endpoint_module,
+                "_release_market_review_lock",
+            ):
+                accepted = trigger_market_review(request=request, config=config)
+                worker, args, kwargs = executor.calls[0]
+                worker(*args, **kwargs)
+                completed = get_analysis_status(accepted.task_id)
+
+            self.assertEqual(
+                polled_snapshots,
+                [
+                    ("processing", 20, "正在获取主要指数行情..."),
+                    ("processing", 70, "正在调用大模型生成复盘报告（等待模型响应）..."),
+                ],
+            )
+            self.assertEqual(completed.status, "completed")
+            self.assertEqual(completed.progress, 100)
+            self.assertEqual(completed.message, "任务执行完成")
+
+            progress_events = [
+                (data["progress"], data["message"])
+                for event_type, data in sse_events
+                if event_type == "task_progress"
+            ]
+            self.assertEqual(
+                progress_events,
+                [
+                    (20, "正在获取主要指数行情..."),
+                    (70, "正在调用大模型生成复盘报告（等待模型响应）..."),
+                ],
+            )
+        finally:
+            AnalysisTaskQueue._instance = original_queue_instance
+
+    def test_market_review_background_progress_callback_is_fail_open(self) -> None:
+        """Issue #2731: errors from task_queue.update_task_progress must never fail market review."""
+        if analysis_endpoint_module is None:
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+
+        failing_queue = MagicMock()
+        failing_queue.update_task_progress.side_effect = RuntimeError("queue lock failure")
+
+        def _fake_run_market_review(**kwargs):
+            kwargs["progress_callback"](45, "正在获取行业板块与概念题材榜...")
+            return SimpleNamespace(
+                report="## 大盘复盘",
+                market_review_payload={"kind": "market_review", "region": "cn", "sections": []},
+            )
+
+        with patch.object(
+            analysis_endpoint_module,
+            "_build_market_review_runtime",
+            return_value=(MagicMock(), MagicMock(), MagicMock()),
+        ), patch(
+            "src.core.market_review.run_market_review",
+            side_effect=_fake_run_market_review,
+        ), patch(
+            "api.v1.endpoints.analysis.get_task_queue",
+            return_value=failing_queue,
+        ), patch.object(
+            analysis_endpoint_module,
+            "_release_market_review_lock",
+        ):
+            payload = analysis_endpoint_module._run_market_review_background(
+                send_notification=False,
+                effective_region="cn",
+                lock_token=None,
+                config=SimpleNamespace(report_language="zh", market_review_region="cn"),
+                query_id="task-fail-open",
+            )
+
+        self.assertEqual(payload["result"], "## 大盘复盘")
+        failing_queue.update_task_progress.assert_called_once_with(
+            "task-fail-open",
+            45,
+            "正在获取行业板块与概念题材榜...",
+        )
 
     def test_market_review_background_uses_runtime_region_when_request_omits_override(self) -> None:
         if analysis_endpoint_module is None:
@@ -4819,7 +4958,7 @@ class BatchTaskQueueContractTestCase(unittest.TestCase):
 
 
 class ImageStockExtractorContractTestCase(unittest.TestCase):
-    def test_litellm_completion_patch_target_remains_available(self) -> None:
+    def test_dispatch_completion_patch_target_remains_available(self) -> None:
         cfg = SimpleNamespace(
             vision_model="",
             openai_vision_model=None,
@@ -4840,7 +4979,7 @@ class ImageStockExtractorContractTestCase(unittest.TestCase):
         response.choices = [choice]
 
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion", return_value=response) as mock_completion:
+             patch("src.services.image_stock_extractor.dispatch_completion", return_value=response) as mock_completion:
             result = _call_litellm_vision("base64data", "image/jpeg")
 
         self.assertEqual(result, '["600519"]')

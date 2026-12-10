@@ -28,6 +28,11 @@ from typing import Any, Callable, Dict, List, Optional
 
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.dashboard_payload import sanitize_agent_dashboard_payload
+from src.agent.news_evidence import (
+    NewsEvidenceAccumulator,
+    get_current_news_evidence,
+    set_news_evidence_accumulator,
+)
 from src.agent.protocols import StageFailureReason
 from src.agent.stream_events import stream_event
 from src.agent.tools.registry import ToolRegistry
@@ -59,6 +64,7 @@ __all__ = [
     "RunLoopResult",
     "parse_dashboard_json",
     "run_agent_loop",
+    "sanitize_non_finite_floats",
     "serialize_tool_result",
     "try_parse_json",
     "_build_tool_cache_key",
@@ -84,6 +90,7 @@ _THINKING_TOOL_LABELS: Dict[str, str] = {
     "analyze_pattern": "K线形态识别",
     "get_volume_analysis": "量能分析",
     "calculate_ma": "均线计算",
+    "calculate_quant_factors": "量化多因子计算",
     "get_skill_backtest_summary": "技能回测概览",
     "get_strategy_backtest_summary": "策略回测概览",
     "get_stock_backtest_summary": "个股回测数据",
@@ -107,6 +114,7 @@ class RunLoopResult:
     models_used: List[str] = field(default_factory=list)
     error: Optional[str] = None
     failure_reason: Optional[StageFailureReason] = None
+    finish_reason: Optional[str] = None
     # Raw messages list at the end of the loop (callers may want to persist)
     messages: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -120,6 +128,67 @@ class RunLoopResult:
 # Helpers
 # ============================================================
 
+_TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens"})
+
+
+def _is_truncated_finish_reason(finish_reason: Any) -> bool:
+    """Return True when the provider stop/finish reason indicates output truncation."""
+    if not isinstance(finish_reason, str):
+        return False
+    return finish_reason.strip().lower() in _TRUNCATED_FINISH_REASONS
+
+
+def sanitize_non_finite_floats(value: Any) -> Any:
+    """Iteratively replace NaN/Infinity floats with None without hitting Python recursion limits."""
+    root = [value]
+    active_ids: set[int] = set()
+    stack: List[tuple[str, Any, Any, Any]] = [("SET", root, 0, value)]
+    while stack:
+        action, parent, key, current = stack.pop()
+        if action == "EXIT":
+            active_ids.discard(parent)
+            continue
+        if action == "BUILD_TUPLE":
+            parent[key] = tuple(current)
+            active_ids.discard(id(current))
+            continue
+
+        if isinstance(current, float):
+            parent[key] = current if math.isfinite(current) else None
+        elif isinstance(current, dict):
+            obj_id = id(current)
+            if obj_id in active_ids:
+                parent[key] = None
+                continue
+            active_ids.add(obj_id)
+            cloned_dict = dict(current)
+            parent[key] = cloned_dict
+            stack.append(("EXIT", obj_id, None, None))
+            for child_key, child_val in cloned_dict.items():
+                if isinstance(child_val, (float, dict, list, tuple)):
+                    stack.append(("SET", cloned_dict, child_key, child_val))
+        elif isinstance(current, list):
+            obj_id = id(current)
+            if obj_id in active_ids:
+                parent[key] = None
+                continue
+            active_ids.add(obj_id)
+            cloned_list = list(current)
+            parent[key] = cloned_list
+            stack.append(("EXIT", obj_id, None, None))
+            for idx, child_val in enumerate(cloned_list):
+                if isinstance(child_val, (float, dict, list, tuple)):
+                    stack.append(("SET", cloned_list, idx, child_val))
+        elif isinstance(current, tuple):
+            staging = list(current)
+            active_ids.add(id(staging))
+            stack.append(("BUILD_TUPLE", parent, key, staging))
+            for idx, child_val in enumerate(staging):
+                if isinstance(child_val, (float, dict, list, tuple)):
+                    stack.append(("SET", staging, idx, child_val))
+    return root[0]
+
+
 def parse_dashboard_json(content: str) -> Optional[Dict[str, Any]]:
     """Extract and parse a Decision Dashboard JSON from agent text.
 
@@ -129,7 +198,7 @@ def parse_dashboard_json(content: str) -> Optional[Dict[str, Any]]:
     3. ``json_repair`` library
     4. Brace-delimited substring
     """
-    if not content:
+    if not isinstance(content, str) or not content:
         return None
 
     from json_repair import repair_json
@@ -171,11 +240,55 @@ def parse_dashboard_json(content: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+_SENTIMENT_SCORE_STR_RE = re.compile(
+    r"^\s*([+-]?\d+(?:\.\d+)?)\s*(?:分|%|点|점|pts?|points?|/100)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_dashboard_sentiment_score(value: Any) -> Optional[int]:
+    """Parse a finite integer dashboard sentiment score within [0, 100]."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, int):
+            return value if 0 <= value <= 100 else None
+        return int(value) if math.isfinite(value) and 0.0 <= value <= 100.0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except OverflowError:
+            return None
+        except ValueError:
+            match = _SENTIMENT_SCORE_STR_RE.match(text)
+            if not match:
+                return None
+            try:
+                num = float(match.group(1))
+            except (OverflowError, ValueError):
+                return None
+        return int(num) if math.isfinite(num) and 0.0 <= num <= 100.0 else None
+    return None
+
+
 def _finalize_dashboard_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Sanitize reserved fields before running normal dashboard normalization."""
     sanitized = sanitize_agent_dashboard_payload(payload)
+    sanitized = sanitize_non_finite_floats(sanitized)
+    if "sentiment_score" in sanitized:
+        if _parse_dashboard_sentiment_score(sanitized.get("sentiment_score")) is None:
+            sanitized["sentiment_score"] = None
+    nested_dashboard = sanitized.get("dashboard")
+    if isinstance(nested_dashboard, dict) and "sentiment_score" in nested_dashboard:
+        if _parse_dashboard_sentiment_score(nested_dashboard.get("sentiment_score")) is None:
+            nested_copy = dict(nested_dashboard)
+            nested_copy["sentiment_score"] = None
+            sanitized["dashboard"] = nested_copy
     normalize_report_signal_attribution(sanitized)
-    return sanitized
+    return sanitize_non_finite_floats(sanitized)
 
 
 def try_parse_json(text: str) -> Optional[Dict[str, Any]]:
@@ -190,7 +303,7 @@ def try_parse_json(text: str) -> Optional[Dict[str, Any]]:
     This is the shared utility that all agent ``post_process`` methods
     should use instead of duplicating the same logic.
     """
-    if not text:
+    if not isinstance(text, str) or not text:
         return None
 
     candidates: List[str] = []
@@ -492,6 +605,46 @@ def run_agent_loop(
                 messages=messages,
             ))
 
+        raw_finish_reason = getattr(response, "finish_reason", None)
+        finish_reason = (
+            raw_finish_reason.strip()
+            if isinstance(raw_finish_reason, str) and raw_finish_reason.strip()
+            else None
+        )
+        if response.provider != "error" and _is_truncated_finish_reason(finish_reason):
+            if response.tool_calls:
+                trunc_error = (
+                    f"LLM response truncated (finish_reason={finish_reason}) "
+                    f"with {len(response.tool_calls)} unfinished tool call(s); "
+                    "refusing to execute partial tool call(s)."
+                )
+            else:
+                trunc_error = (
+                    f"LLM response truncated (finish_reason={finish_reason}); "
+                    "final answer is incomplete."
+                )
+            logger.warning(
+                "Agent step %d/%d stopped due to truncated LLM response "
+                "(finish_reason=%s, tool_calls=%d)",
+                step + 1,
+                max_steps,
+                finish_reason,
+                len(response.tool_calls or []),
+            )
+            return _finish(RunLoopResult(
+                success=False,
+                content="",
+                tool_calls_log=tool_calls_log,
+                total_steps=step + 1,
+                total_tokens=total_tokens,
+                provider=provider_used,
+                models_used=models_used,
+                error=trunc_error,
+                failure_reason=StageFailureReason.STAGE_FAILURE,
+                finish_reason=finish_reason,
+                messages=messages,
+            ))
+
         if response.tool_calls:
             # ---- tool execution branch ----
             logger.info(
@@ -577,8 +730,24 @@ def run_agent_loop(
             if progress_callback:
                 progress_callback(stream_event("generating", step=step + 1, message="正在生成最终分析..."))
 
-            final_content = response.content or ""
+            final_content = response.content if isinstance(response.content, str) else ""
             is_error = response.provider == "error"
+            if (
+                not is_error
+                and final_content
+                and tool_decls
+                and response.reasoning_content is not None
+            ):
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": final_content,
+                        "_trace_provider": response.provider,
+                        "_trace_model": m,
+                        "_trace_final_reasoning": True,
+                        "reasoning_content": response.reasoning_content,
+                    }
+                )
 
             return _finish(RunLoopResult(
                 success=not is_error and bool(final_content),
@@ -590,6 +759,7 @@ def run_agent_loop(
                 models_used=models_used,
                 error=final_content if is_error else None,
                 failure_reason=(StageFailureReason.STAGE_FAILURE if is_error else None),
+                finish_reason=finish_reason,
                 messages=messages,
             ))
 
@@ -612,6 +782,216 @@ def run_agent_loop(
 # ============================================================
 # Internal tool execution
 # ============================================================
+
+_TOOL_SUMMARY_MAX_CHARS = 80
+_SUMMARY_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_SUMMARY_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-]+|"
+    r"(?:sk|rk|pk|tvly|ghp|github_pat|xox[baprs])-[A-Za-z0-9_\-]{6,}|"
+    r"(?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+)",
+    re.IGNORECASE,
+)
+_KNOWN_SUMMARY_TOOLS = frozenset({
+    "get_realtime_quote",
+    "get_daily_history",
+    "analyze_trend",
+    "search_stock_news",
+    "search_comprehensive_intel",
+    "get_chip_distribution",
+    "get_stock_info",
+})
+
+
+def _sanitize_tool_summary_text(value: Any, max_chars: int = _TOOL_SUMMARY_MAX_CHARS) -> Optional[str]:
+    """Redact URLs/credentials, collapse whitespace, and cap length at ``max_chars``."""
+    if not isinstance(value, str):
+        return None
+    text = _SUMMARY_URL_RE.sub("[url]", value)
+    text = _SUMMARY_SECRET_RE.sub("[redacted]", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return text
+
+
+def _coerce_summary_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _summarize_tool_result(
+    tool_name: str,
+    arguments: Any,
+    result_str: str,
+    *,
+    success: bool,
+    timed_out: bool = False,
+    guarded: bool = False,
+) -> Optional[str]:
+    """Build a short, deterministic, redacted progress summary (<= 80 chars) for ``tool_done``.
+
+    Never raises exceptions and returns ``None`` for unknown/unstructured tools so
+    existing ``stream_event`` payloads keep backward-compatible keys.
+    """
+    try:
+        if tool_name not in _KNOWN_SUMMARY_TOOLS:
+            return None
+
+        arg_code = ""
+        if isinstance(arguments, dict):
+            raw_code = arguments.get("stock_code") or arguments.get("code")
+            if isinstance(raw_code, (str, int)) and not isinstance(raw_code, bool):
+                arg_code = str(raw_code).strip()
+
+        if timed_out:
+            prefix = f"{arg_code} · " if arg_code else ""
+            return _sanitize_tool_summary_text(f"{prefix}timed out")
+        if guarded:
+            return _sanitize_tool_summary_text("scope guard blocked")
+        if not success:
+            prefix = f"{arg_code} · " if arg_code else ""
+            return _sanitize_tool_summary_text(f"{prefix}unavailable")
+
+        if not isinstance(result_str, str) or not result_str.strip():
+            return None
+
+        payload = json.loads(result_str)
+        if not isinstance(payload, dict):
+            return None
+
+        code = str(payload.get("code") or arg_code or "").strip()
+
+        if tool_name == "get_realtime_quote":
+            price = _coerce_summary_float(payload.get("price"))
+            chg = _coerce_summary_float(payload.get("change_pct"))
+            is_stale = bool(payload.get("is_stale") or payload.get("price_stale"))
+            parts: List[str] = []
+            if is_stale:
+                parts.append("[stale]")
+            if code:
+                parts.append(code)
+            if price is not None:
+                parts.append(f"{price:.2f}")
+            if chg is not None:
+                parts.append(f"({chg:+.2f}%)")
+            return _sanitize_tool_summary_text(" ".join(parts))
+
+        if tool_name == "analyze_trend":
+            alignment = str(payload.get("ma_alignment") or payload.get("trend_status") or "").strip()
+            score = _coerce_summary_float(
+                payload.get("signal_score")
+                if payload.get("signal_score") is not None
+                else payload.get("trend_strength")
+            )
+            rsi = _coerce_summary_float(
+                payload.get("rsi_12") if payload.get("rsi_12") is not None else payload.get("rsi_6")
+            )
+            is_stale = bool(payload.get("is_stale"))
+            raw_date = payload.get("data_date")
+            date_text = (
+                str(raw_date).split(" ")[0].split("T")[0][:10].strip()
+                if isinstance(raw_date, str)
+                else ""
+            )
+            segments: List[str] = []
+            if is_stale:
+                segments.append(f"[stale {date_text}]" if date_text else "[stale]")
+            if alignment:
+                segments.append(alignment)
+            if score is not None:
+                segments.append(f"score {int(round(score))}")
+            if rsi is not None:
+                segments.append(f"RSI {rsi:.1f}")
+            return _sanitize_tool_summary_text(" · ".join(segments))
+
+        if tool_name == "get_daily_history":
+            records = payload.get("data")
+            bar_count = payload.get("actual_records")
+            if not isinstance(bar_count, int) or isinstance(bar_count, bool):
+                bar_count = payload.get("total_records")
+            if not isinstance(bar_count, int) or isinstance(bar_count, bool):
+                bar_count = len(records) if isinstance(records, list) else None
+            if bar_count is None:
+                return None
+            date_span = ""
+            if isinstance(records, list) and records:
+                first_rec = records[0] if isinstance(records[0], dict) else {}
+                last_rec = records[-1] if isinstance(records[-1], dict) else {}
+                d_start = str(first_rec.get("date") or "").split(" ")[0].split("T")[0][:10]
+                d_end = str(last_rec.get("date") or "").split(" ")[0].split("T")[0][:10]
+                if d_start and d_end:
+                    date_span = f" ({d_start}~{d_end})" if d_start != d_end else f" ({d_end})"
+            bar_label = "bar" if bar_count == 1 else "bars"
+            is_stale = bool(payload.get("is_stale")) or payload.get("source") == "db_cache_stale"
+            stale_prefix = "[stale] · " if is_stale else ""
+            prefix = f"{code} · " if code else ""
+            return _sanitize_tool_summary_text(f"{stale_prefix}{prefix}{bar_count} {bar_label}{date_span}")
+
+        if tool_name == "search_stock_news":
+            count = payload.get("results_count")
+            if not isinstance(count, int) or isinstance(count, bool):
+                results_list = payload.get("results")
+                count = len(results_list) if isinstance(results_list, list) else None
+            if count is None:
+                return None
+            noun = "article" if count == 1 else "articles"
+            prefix = f"{code} · " if code else ""
+            return _sanitize_tool_summary_text(f"{prefix}{count} {noun}")
+
+        if tool_name == "search_comprehensive_intel":
+            dims = payload.get("dimensions")
+            if not isinstance(dims, dict):
+                return None
+            total_items = 0
+            dim_count = 0
+            for dim_val in dims.values():
+                if isinstance(dim_val, dict):
+                    dim_count += 1
+                    c = dim_val.get("results_count")
+                    if isinstance(c, int) and not isinstance(c, bool):
+                        total_items += c
+            noun = "item" if total_items == 1 else "items"
+            prefix = f"{code} · " if code else ""
+            return _sanitize_tool_summary_text(f"{prefix}{total_items} {noun} ({dim_count} dims)")
+
+        if tool_name == "get_chip_distribution":
+            profit_ratio = _coerce_summary_float(payload.get("profit_ratio"))
+            avg_cost = _coerce_summary_float(payload.get("avg_cost"))
+            segments = []
+            if code:
+                segments.append(code)
+            if profit_ratio is not None:
+                pct = profit_ratio * 100.0 if abs(profit_ratio) <= 1.0 else profit_ratio
+                segments.append(f"profit {pct:.1f}%")
+            if avg_cost is not None:
+                segments.append(f"cost {avg_cost:.2f}")
+            return _sanitize_tool_summary_text(" · ".join(segments))
+
+        if tool_name == "get_stock_info":
+            pe = _coerce_summary_float(payload.get("pe_ratio"))
+            pb = _coerce_summary_float(payload.get("pb_ratio"))
+            segments = []
+            if code:
+                segments.append(code)
+            if pe is not None:
+                segments.append(f"PE {pe:.1f}")
+            if pb is not None:
+                segments.append(f"PB {pb:.2f}")
+            if len(segments) == 1 and isinstance(payload.get("name"), str) and payload["name"].strip():
+                segments.append(payload["name"].strip())
+            return _sanitize_tool_summary_text(" · ".join(segments))
+
+        return None
+    except Exception:
+        return None
+
 
 def _coerce_positive_timeout(value) -> Optional[float]:
     """Coerce a timeout candidate to a positive finite float, else ``None``.
@@ -772,8 +1152,21 @@ def _execute_tools(
             dur = round(timeout_s, 2)
             cached = False
         if progress_callback:
+            summary = _summarize_tool_result(
+                tc_item.name,
+                tc_item.arguments,
+                result_str,
+                success=success,
+                timed_out=bool(timed_out),
+                guarded=guard_result is not None,
+            )
             progress_callback(stream_event(
-                "tool_done", step=step, tool=tc_item.name, success=success, duration=dur,
+                "tool_done",
+                step=step,
+                tool=tc_item.name,
+                success=success,
+                duration=dur,
+                summary=summary,
             ))
         log_entry = {
             "step": step, "tool": tc_item.name, "arguments": tc_item.arguments,
@@ -816,8 +1209,10 @@ def _execute_tools(
     abandoned_tools = threading.Event()
     pool = stock_child_thread_pool(min(len(plan), 5), "agent-tool", abandon_workers_when=abandoned_tools)
     stock_token = get_current_stock_cancellation()
+    parent_news_evidence = get_current_news_evidence()
     futures: Dict[Any, Any] = {}
     cancel_of: Dict[Any, threading.Event] = {}
+    staged_news_of: Dict[Any, NewsEvidenceAccumulator] = {}
     # ``deadline_of`` maps a Future to a single-element holder list; the worker
     # writes the deadline into it when it *starts* running (see
     # ``_exec_with_deadline``).  ``None`` until then means "still queued / no
@@ -833,6 +1228,10 @@ def _execute_tools(
             cancel_event = threading.Event()
             ctx = contextvars.copy_context()
             ctx.run(TOOL_CANCEL_EVENT.set, cancel_event)
+            staged_news: Optional[NewsEvidenceAccumulator] = None
+            if parent_news_evidence is not None:
+                staged_news = NewsEvidenceAccumulator()
+                ctx.run(set_news_evidence_accumulator, staged_news)
             deadline_holder: List[Optional[float]] = [None]
             if stock_token is not None:
                 # A reusable pool thread follows the pool's lifetime. Work
@@ -841,6 +1240,8 @@ def _execute_tools(
             fut = pool.submit(ctx.run, _exec_with_deadline, tc, per_tool_timeout, deadline_holder)
             futures[fut] = tc
             cancel_of[fut] = cancel_event
+            if staged_news is not None:
+                staged_news_of[fut] = staged_news
             timeout_of[fut] = per_tool_timeout or 0.0
             deadline_of[fut] = deadline_holder
 
@@ -881,7 +1282,11 @@ def _execute_tools(
             raise_if_stock_cancelled()
             for fut in done:
                 pending.discard(fut)
-                _record(futures[fut], timed_out=False, out=fut.result())
+                out = fut.result()
+                staged_news = staged_news_of.get(fut)
+                if parent_news_evidence is not None and staged_news is not None:
+                    parent_news_evidence.merge_from(staged_news)
+                _record(futures[fut], timed_out=False, out=out)
 
             now = time.monotonic()
             for fut in list(pending):

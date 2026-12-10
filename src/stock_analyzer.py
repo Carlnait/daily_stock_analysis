@@ -17,8 +17,10 @@
 """
 
 import logging
-from dataclasses import dataclass, field
-from typing import Dict, Any, List
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, is_dataclass
+import math
+from typing import Any, Dict, List, Optional
 from enum import Enum
 
 import pandas as pd
@@ -29,6 +31,137 @@ from src.utils.rsi import wilder_rsi
 from src.schemas.decision_scale import signal_key_for_score
 
 logger = logging.getLogger(__name__)
+
+INSUFFICIENT_DATA_RISK_FACTOR = "数据不足，无法完成分析"
+_TREND_DEFAULT_NUMERIC_FIELDS = (
+    "current_price",
+    "ma5",
+    "ma10",
+    "ma20",
+    "ma60",
+    "trend_strength",
+    "signal_score",
+    "bias_ma5",
+    "bias_ma10",
+    "bias_ma20",
+    "volume_ratio_5d",
+    "macd_dif",
+    "macd_dea",
+    "macd_bar",
+    "rsi_6",
+    "rsi_12",
+    "rsi_24",
+)
+_TREND_NONEMPTY_TEXT_OR_COLLECTION_FIELDS = (
+    "ma_alignment",
+    "volume_trend",
+    "macd_signal",
+    "rsi_signal",
+    "signal_reasons",
+    "quant_factors",
+    "resistance_levels",
+    "support_levels",
+)
+_TREND_BOOL_FLAG_FIELDS = ("support_ma5", "support_ma10")
+_TREND_ALL_SCHEMA_FIELDS = frozenset(
+    {
+        "code",
+        "risk_factors",
+        "trend_status",
+        "volume_status",
+        "buy_signal",
+        "macd_status",
+        "rsi_status",
+        *_TREND_DEFAULT_NUMERIC_FIELDS,
+        *_TREND_NONEMPTY_TEXT_OR_COLLECTION_FIELDS,
+        *_TREND_BOOL_FLAG_FIELDS,
+    }
+)
+
+
+def _is_finite_nonzero_number(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(num) and num != 0.0
+
+
+def _extract_trend_mapping(trend_result: Any) -> Optional[Mapping[str, Any]]:
+    if trend_result is None:
+        return None
+    if isinstance(trend_result, Mapping):
+        return trend_result
+    to_dict = getattr(trend_result, "to_dict", None)
+    if callable(to_dict):
+        try:
+            mapped = to_dict()
+            if isinstance(mapped, Mapping):
+                return mapped
+        except Exception:
+            return None
+    if is_dataclass(trend_result) and not isinstance(trend_result, type):
+        return {f.name: getattr(trend_result, f.name) for f in fields(trend_result)}
+    return None
+
+
+def is_trend_result_populated(trend_result: Any) -> bool:
+    """Return True only when *trend_result* contains computed technical metrics.
+
+    ``StockTrendAnalyzer.analyze()`` returns a non-None default all-zero
+    ``TrendAnalysisResult`` with ``INSUFFICIENT_DATA_RISK_FACTOR`` when fewer
+    than 20 bars are available. Treating that placeholder as ready data misleads
+    callers (single-agent prompt injection and AnalysisContextPack technical
+    availability).
+    """
+    data = _extract_trend_mapping(trend_result)
+    if not data:
+        return False
+
+    risk_factors = data.get("risk_factors")
+    has_insufficient_marker = isinstance(risk_factors, (list, tuple, set)) and (
+        INSUFFICIENT_DATA_RISK_FACTOR in risk_factors
+    )
+    has_core_price_or_ma = any(
+        _is_finite_nonzero_number(data.get(key))
+        for key in ("current_price", "ma5", "ma10", "ma20", "ma60")
+    )
+    if has_insufficient_marker and not has_core_price_or_ma:
+        return False
+
+    if any(_is_finite_nonzero_number(data.get(key)) for key in _TREND_DEFAULT_NUMERIC_FIELDS):
+        return True
+
+    for key in _TREND_NONEMPTY_TEXT_OR_COLLECTION_FIELDS:
+        val = data.get(key)
+        if isinstance(val, str):
+            if val.strip():
+                return True
+        elif val:
+            return True
+
+    if any(bool(data.get(key)) for key in _TREND_BOOL_FLAG_FIELDS):
+        return True
+
+    default_statuses = {
+        "trend_status": {None, "", TrendStatus.CONSOLIDATION, TrendStatus.CONSOLIDATION.value},
+        "volume_status": {None, "", VolumeStatus.NORMAL, VolumeStatus.NORMAL.value},
+        "buy_signal": {None, "", BuySignal.WAIT, BuySignal.WAIT.value},
+        "macd_status": {None, "", MACDStatus.BULLISH, MACDStatus.BULLISH.value},
+        "rsi_status": {None, "", RSIStatus.NEUTRAL, RSIStatus.NEUTRAL.value},
+    }
+    for key, defaults in default_statuses.items():
+        val = data.get(key)
+        if val not in defaults:
+            return True
+
+    for key, val in data.items():
+        if key not in _TREND_ALL_SCHEMA_FIELDS and val not in (None, "", False, 0, 0.0, [], {}):
+            return True
+
+    return False
 
 
 class TrendStatus(Enum):
@@ -105,7 +238,7 @@ class TrendAnalysisResult:
     
     # 量能分析
     volume_status: VolumeStatus = VolumeStatus.NORMAL
-    volume_ratio_5d: float = 0.0     # 当日成交量/5日均量
+    volume_ratio_5d: Optional[float] = 0.0  # 当日成交量/5日均量
     volume_trend: str = ""           # 量能趋势描述
     
     # 支撑压力
@@ -133,9 +266,10 @@ class TrendAnalysisResult:
     signal_score: int = 0            # 综合评分 0-100
     signal_reasons: List[str] = field(default_factory=list)
     risk_factors: List[str] = field(default_factory=list)
-    
+    quant_factors: Optional[Dict[str, Any]] = None
+
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             'code': self.code,
             'trend_status': self.trend_status.value,
             'ma_alignment': self.ma_alignment,
@@ -168,6 +302,9 @@ class TrendAnalysisResult:
             'rsi_status': self.rsi_status.value,
             'rsi_signal': self.rsi_signal,
         }
+        if self.quant_factors is not None:
+            payload['quant_factors'] = self.quant_factors
+        return payload
 
 
 class StockTrendAnalyzer:
@@ -219,7 +356,7 @@ class StockTrendAnalyzer:
         
         if df is None or df.empty or len(df) < 20:
             logger.warning(f"{code} insufficient data for trend analysis")
-            result.risk_factors.append("数据不足，无法完成分析")
+            result.risk_factors.append(INSUFFICIENT_DATA_RISK_FACTOR)
             return result
         
         # 确保数据按日期排序
@@ -260,6 +397,16 @@ class StockTrendAnalyzer:
 
         # 7. 生成买入信号
         self._generate_signal(result)
+
+        # 8. 补充多因子量化指标（不改变既有 signal_score）
+        try:
+            from src.quant_factors import compute_quant_factors
+
+            qf = compute_quant_factors(df, code)
+            if qf.sufficient_data:
+                result.quant_factors = qf.to_dict()
+        except Exception as e:
+            logger.warning(f"{code} quant factor computation failed: {e}")
 
         return result
     
@@ -404,6 +551,11 @@ class StockTrendAnalyzer:
         if len(df) < 5:
             return
         
+        if df.attrs.get("volume_unverified"):
+            result.volume_ratio_5d = None
+            result.volume_trend = "成交量数据无法核实"
+            return
+
         latest = df.iloc[-1]
         vol_5d_avg = df['volume'].iloc[-6:-1].mean()
         
@@ -750,6 +902,8 @@ class StockTrendAnalyzer:
         Returns:
             格式化的分析文本
         """
+        ratio = result.volume_ratio_5d
+        ratio_text = f"{ratio:.2f}" if ratio is not None else "暂无数据"
         lines = [
             f"=== {result.code} 趋势分析 ===",
             f"",
@@ -764,7 +918,7 @@ class StockTrendAnalyzer:
             f"   MA20: {result.ma20:.2f} (乖离 {result.bias_ma20:+.2f}%)",
             f"",
             f"📊 量能分析: {result.volume_status.value}",
-            f"   量比(vs5日): {result.volume_ratio_5d:.2f}",
+            f"   量比(vs5日): {ratio_text}",
             f"   量能趋势: {result.volume_trend}",
             f"",
             f"📈 MACD指标: {result.macd_status.value}",
@@ -783,15 +937,24 @@ class StockTrendAnalyzer:
             f"   综合评分: {result.signal_score}/100",
         ]
 
+        if result.quant_factors:
+            from src.quant_factors import format_quant_factors_summary
+
+            qf_summary = format_quant_factors_summary(result.quant_factors)
+            if qf_summary:
+                lines.append("")
+                lines.append("📐 量化多因子指标:")
+                lines.append(qf_summary)
+
         if result.signal_reasons:
-            lines.append(f"")
-            lines.append(f"✅ 买入理由:")
+            lines.append("")
+            lines.append("✅ 买入理由:")
             for reason in result.signal_reasons:
                 lines.append(f"   {reason}")
 
         if result.risk_factors:
-            lines.append(f"")
-            lines.append(f"⚠️ 风险因素:")
+            lines.append("")
+            lines.append("⚠️ 风险因素:")
             for risk in result.risk_factors:
                 lines.append(f"   {risk}")
 

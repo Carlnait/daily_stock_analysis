@@ -45,6 +45,17 @@ def parse_json_field(value: Any) -> Any:
     return value
 
 
+def normalize_non_finite_json_values(value: Any) -> Any:
+    """Replace non-finite floats with None without mutating the payload."""
+    if isinstance(value, (list, tuple)):
+        return [normalize_non_finite_json_values(item) for item in value]
+    if isinstance(value, dict):
+        return {key: normalize_non_finite_json_values(item) for key, item in value.items()}
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def _non_empty_dict(value: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(value, dict):
         return None
@@ -371,10 +382,13 @@ def normalize_signal_attribution_values(signal_attr: Optional[Dict[str, Any]]) -
             - float in [0, 100] if valid
             - None if unparsable / N/A / empty
         """
-        if raw is None:
+        if raw is None or isinstance(raw, bool):
             return None
         if isinstance(raw, (int, float)):
-            val = float(raw)
+            try:
+                val = float(raw)
+            except (OverflowError, TypeError, ValueError):
+                return None
             if not math.isfinite(val):
                 return None
             # Clamp to [0, 100] — values outside this range are invalid
@@ -390,7 +404,7 @@ def normalize_signal_attribution_values(signal_attr: Optional[Dict[str, Any]]) -
                     return None
                 # Clamp to [0, 100]
                 return max(0.0, min(100.0, val))
-            except ValueError:
+            except (OverflowError, ValueError):
                 return None
         return None
 

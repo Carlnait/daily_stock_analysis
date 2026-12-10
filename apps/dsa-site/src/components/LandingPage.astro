@@ -196,16 +196,16 @@ python main.py --serve                      # 启动 Web 工作台（8000 端口
 const docCards = isEn
   ? [
       { tag: 'START', title: 'Quick Start & Runtimes', desc: 'Compare Desktop App, GitHub Actions, Docker, and CLI in one view.', href: localizeDoc('/docs/getting-started/quick-start/') },
-      { tag: 'MARKETS', title: '6-Market Support Matrix', desc: 'Coverage and fallback rules for A-shares, HK, US, JP, KR, TW, and ETFs.', href: localizeDoc('/docs/features/market-support/') },
-      { tag: 'LLM', title: 'LLM Router & Models', desc: 'Configure Gemini, Claude, DeepSeek, OpenAI-compatible gateways, and Ollama.', href: localizeDoc('/docs/configuration/llm-guide/') },
+      { tag: 'MARKETS', title: '7-Market Support Matrix', desc: 'Coverage and fallback rules for A-shares, HK, US, JP, KR, TW, AU (ASX), and ETFs.', href: localizeDoc('/docs/features/market-support/') },
+      { tag: 'LLM', title: 'LLM Router & Models', desc: 'Configure Gemini, Claude, DeepSeek, OpenAI-compatible relays, Azure/Vertex, and Ollama over native HTTPX.', href: localizeDoc('/docs/configuration/llm-guide/') },
       { tag: 'DATA', title: 'Data Sources & TickPlus', desc: 'Priority chains, circuit breakers, TickPlus, Tushare, and Longbridge setup.', href: localizeDoc('/docs/configuration/data-sources/') },
       { tag: 'BOTS', title: 'Notifications & Bots', desc: 'Connect WeChat Work, Feishu, DingTalk, Telegram, Discord, Slack, and Email.', href: localizeDoc('/docs/configuration/bot-commands/') },
       { tag: 'OPENAPI', title: `OpenAPI Explorer (${siteMeta.apiEndpointCount})`, desc: 'Searchable viewer for the curated static OpenAPI 3.1 snapshot (docs/architecture/api_spec.json).', href: localizeDoc('/docs/reference/api/') },
     ]
   : [
       { tag: 'START', title: '选择运行方式（快速开始）', desc: '桌面端、GitHub Actions、Docker 与本地 CLI 四路径对比与 5 分钟上手。', href: '/docs/getting-started/quick-start/' },
-      { tag: 'MARKETS', title: '6 大市场支持边界', desc: '明确 A 股、港股、美股、日股、韩股、台股及 ETF 的字段可用性与降级规则。', href: '/docs/features/market-support/' },
-      { tag: 'LLM', title: 'LLM 大模型路由配置', desc: '接入 Gemini、Claude、DeepSeek、OpenAI 兼容网关、Ollama 本地模型与 LiteLLM。', href: '/docs/configuration/llm-guide/' },
+      { tag: 'MARKETS', title: '7 大市场支持边界', desc: '明确 A 股、港股、美股、日股、韩股、台股、澳股（ASX）及 ETF 的字段可用性与降级规则。', href: '/docs/features/market-support/' },
+      { tag: 'LLM', title: 'LLM 大模型路由配置', desc: '基于内置原生 HTTPX 多协议引擎接入 Gemini、Claude、DeepSeek、OpenAI 兼容中转站与本地 Ollama。', href: '/docs/configuration/llm-guide/' },
       { tag: 'DATA', title: '数据源稳定性与 TickPlus', desc: '多源 Fallback 优先级、短期熔断恢复与 TickPlus / Tushare / Longbridge 指南。', href: '/docs/configuration/data-sources/' },
       { tag: 'BOTS', title: '通知渠道与 Bot 平台', desc: '企业微信、飞书、钉钉、Telegram、Discord、Slack、邮件与 OpenClaw / Grok 集成。', href: '/docs/configuration/notifications/' },
       { tag: 'OPENAPI', title: `OpenAPI 接口浏览器 (${siteMeta.apiEndpointCount})`, desc: '交互式检索主仓静态 OpenAPI 3.1 架构快照（docs/architecture/api_spec.json）中的核心端点与 Schema。', href: '/docs/reference/api/' },
@@ -238,8 +238,8 @@ const initialSample = stageSamples[0];
     <meta
       name="description"
       content={isEn
-        ? 'Open-source LLM stock analysis across A-shares, HK, US, JP, KR, and TW markets with decision dashboards, 15 Agent strategies, backtesting, and multi-channel delivery.'
-        : '基于 AI 大模型的 A股/港股/美股/日股/韩股/台股智能分析系统，提供每日决策仪表盘、大盘复盘、15 种 Agent 策略问股、告警风控与多渠道推送。'}
+        ? 'Open-source LLM stock analysis across A-shares, HK, US, JP, KR, TW, and AU (ASX) markets with decision dashboards, 20 Agent strategies, backtesting, and multi-channel delivery.'
+        : '基于 AI 大模型的 A股/港股/美股/日股/韩股/台股/澳股智能分析系统，提供每日决策仪表盘、大盘复盘、20 种 Agent 策略问股、告警风控与多渠道推送。'}
     />
     <link rel="canonical" href={isEn ? 'https://dsa.zhulinsen.tech/en/' : 'https://dsa.zhulinsen.tech/'} />
     <link rel="alternate" hreflang="zh-CN" href="https://dsa.zhulinsen.tech/" />
@@ -375,7 +375,7 @@ const initialSample = stageSamples[0];
             class="px-3 py-1 rounded-full border font-medium"
             style="border-color: var(--ob-border); background: var(--ob-surface); color: var(--ob-muted);"
           >
-            {isEn ? '6 Markets · A / HK / US / JP / KR / TW' : '6 大市场 · A / H / US / JP / KR / TW'}
+            {isEn ? '7 Markets · A / HK / US / JP / KR / TW / AU' : '7 大市场 · A / H / US / JP / KR / TW / AU'}
           </span>
           <span
             class="px-3 py-1 rounded-full border font-medium"
@@ -405,8 +405,8 @@ const initialSample = stageSamples[0];
 
         <p class="text-sm sm:text-lg leading-relaxed max-w-2xl mx-auto" style="color: var(--ob-muted);">
           {isEn
-            ? 'Synthesize multi-source quotes, live financial news, technicals, and 15 built-in Agent strategies. Deploy in 5 minutes via Desktop App, GitHub Actions, or Docker.'
-            : '聚合多源行情、实时金融新闻、筹码技术面与 15 种 Agent 交易策略。无需昂贵服务器，5 分钟通过桌面客户端、GitHub Actions 或 Docker 跑通每日推送闭环。'}
+            ? 'Synthesize multi-source quotes, live financial news, technicals, and 20 built-in Agent strategies. Deploy in 5 minutes via Desktop App, GitHub Actions, or Docker.'
+            : '聚合多源行情、实时金融新闻、筹码技术面与 20 种 Agent 交易策略。无需昂贵服务器，5 分钟通过桌面客户端、GitHub Actions 或 Docker 跑通每日推送闭环。'}
         </p>
 
         <!-- Primary / Secondary CTAs -->
@@ -592,7 +592,7 @@ const initialSample = stageSamples[0];
                   <div class="pt-2 border-t flex items-center justify-between text-xs" style="border-color: var(--ob-border);">
                     <span style="color: var(--ob-subtle);">{isEn ? 'Strategy Skills' : '策略框架'}</span>
                     <a href={localizeDoc('/docs/features/strategies/')} class="no-underline font-medium" style="color: var(--ob-accent);">
-                      {isEn ? '15 Built-in Strategies →' : '15 种 Agent 策略 →'}
+                      {isEn ? '20 Built-in Strategies →' : '20 种 Agent 策略 →'}
                     </a>
                   </div>
                 </div>
@@ -647,7 +647,7 @@ const initialSample = stageSamples[0];
             </h2>
           </div>
           <a href={localizeDoc('/docs/features/market-support/')} class="text-xs font-medium no-underline" style="color: var(--ob-accent);">
-            {isEn ? 'Explore market boundaries →' : '查看 6 大市场边界 →'}
+            {isEn ? 'Explore 7-market boundaries →' : '查看 7 大市场边界 →'}
           </a>
         </div>
 
@@ -669,7 +669,10 @@ const initialSample = stageSamples[0];
                 <span class="px-2.5 py-1 rounded-md border" style="border-color: var(--ob-border); background: var(--ob-surface); color: var(--ob-muted);">YFinance</span>
               </div>
               <div class="flex flex-wrap gap-1.5 text-xs mono-num">
-                {['A股', '港股', '美股', '日股 .T', '韩股 .KS', '台股 .TW'].map((m) => (
+                {(isEn
+                  ? ['A-Share', 'HK', 'US', 'JP .T', 'KR .KS', 'TW .TW', 'AU .AX']
+                  : ['A股', '港股', '美股', '日股 .T', '韩股 .KS', '台股 .TW', '澳股 .AX']
+                ).map((m) => (
                   <span class="px-2 py-0.5 rounded" style="background: var(--ob-surface); color: var(--ob-muted);">{m}</span>
                 ))}
               </div>
@@ -691,12 +694,12 @@ const initialSample = stageSamples[0];
             <div class="ob-card-soft p-4 space-y-2.5">
               <div class="flex items-center justify-between text-xs mono-num">
                 <span style="color: var(--ob-muted);">AGENT STRATEGY MATRIX</span>
-                <span style="color: var(--ob-accent);">15 SKILLS</span>
+                <span style="color: var(--ob-accent);">20 SKILLS</span>
               </div>
               <div class="flex flex-wrap gap-1.5 text-xs">
                 {(isEn
-                  ? ['MA Cross', 'Chan Theory', 'Elliott Wave', 'Bull Trend', 'Hotspots', 'Event Driven', 'Growth', 'ETF Rotation', '+7 Custom YAML']
-                  : ['均线金叉', '缠论结构', '波浪理论', '多头趋势', '热点题材', '事件驱动', '成长质量', 'ETF 轮动', '+7 自定义 YAML']
+                  ? ['MA Cross', 'Chan Theory', 'Elliott Wave', 'Bull Trend', 'Hotspots', 'Event Driven', 'Growth', 'VCP Breakout', '+12 More & YAML']
+                  : ['均线金叉', '缠论结构', '波浪理论', '多头趋势', '热点题材', '事件驱动', '成长质量', 'VCP 突破', '+12 更多与自定义 YAML']
                 ).map((tag, idx) => (
                   <span
                     class="px-2.5 py-1 rounded-md border font-medium"
@@ -713,7 +716,7 @@ const initialSample = stageSamples[0];
             </div>
             <div>
               <h3 class="text-base font-semibold m-0" style="color: var(--ob-ink);">
-                {isEn ? '15 Built-in Strategies & Multi-Turn Q&A' : 'Agent 15 种内置策略与多轮追问'}
+                {isEn ? '20 Built-in Strategies & Multi-Turn Q&A' : 'Agent 20 种内置策略与多轮追问'}
               </h3>
               <p class="text-xs leading-relaxed mt-1.5 mb-0" style="color: var(--ob-muted);">
                 {isEn
@@ -884,18 +887,39 @@ const initialSample = stageSamples[0];
               {isEn ? 'Watchlist tracking, decision dashboards, market reviews, and Agent Q&A.' : '自选股跟踪、决策仪表盘、大盘复盘与 Agent 多策略问股。'}
             </p>
           </div>
-          <a
-            href="https://github.com/ZhuLinsen/alphasift"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="ob-card ob-card-hover p-5 no-underline block"
-          >
-            <div class="text-xs font-semibold mono-num" style="color: var(--ob-muted);">ECOSYSTEM · {isEn ? 'STOCK DISCOVERY' : '全市场选股'}</div>
-            <h3 class="text-base font-bold mt-1.5 mb-0" style="color: var(--ob-ink);">AlphaSift ↗</h3>
-            <p class="text-xs mt-1.5 mb-0 leading-relaxed" style="color: var(--ob-muted);">
-              {isEn ? 'Multi-factor full-market screening and auditable YAML stock discovery.' : '多因子全市场扫描与可审计 YAML 策略，筛选高胜率候选股票池。'}
-            </p>
-          </a>
+          <div class="ob-card ob-card-hover p-5 flex flex-col justify-between gap-3">
+            <div>
+              <div class="text-xs font-semibold mono-num" style="color: var(--ob-muted);">ECOSYSTEM · {isEn ? 'STOCK DISCOVERY' : '全市场选股'}</div>
+              <h3 class="text-base font-bold mt-1.5 mb-0" style="color: var(--ob-ink);">AlphaSift</h3>
+              <p class="text-xs mt-1.5 mb-0 leading-relaxed" style="color: var(--ob-muted);">
+                {isEn
+                  ? 'Automated multi-market daily stock screening with auditable YAML strategies and public T+N paper-tracked performance.'
+                  : '自动化多市场每日选股、可审计 YAML 策略与公开 T+N 纸面跟踪（A 股可选公告排雷与 AI 复核）。'}
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-3 pt-1 text-xs font-semibold">
+              <a
+                href={isEn
+                  ? 'https://alphasift.zhulinsen.tech/?lang=en&utm_source=dsa_site'
+                  : 'https://alphasift.zhulinsen.tech/?lang=zh&utm_source=dsa_site'}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="no-underline hover:underline"
+                style="color: var(--ob-accent-strong);"
+              >
+                {isEn ? 'Daily Picks ↗' : '在线今日榜单 ↗'}
+              </a>
+              <a
+                href="https://github.com/ZhuLinsen/alphasift"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="no-underline hover:underline"
+                style="color: var(--ob-muted);"
+              >
+                GitHub ↗
+              </a>
+            </div>
+          </div>
           <a
             href="https://github.com/ZhuLinsen/alphaevo"
             target="_blank"

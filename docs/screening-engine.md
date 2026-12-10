@@ -46,7 +46,7 @@ SCREENING_EASTMONEY_JITTER_SEC=0.3
 | 路径 | 方法 | 行为 |
 | --- | --- | --- |
 | `/api/v1/screening/status` | GET | 返回开关、引擎状态、契约版本、参考项目和数据源健康信息 |
-| `/api/v1/screening/strategies` | GET | 返回选股策略 |
+| `/api/v1/screening/strategies` | GET | 返回可用选股策略及有效归一化权重 `factor_weights`、实际生效硬过滤 `active_filters`、`requires_daily_features` 与 `style` 元数据 |
 | `/api/v1/screening/hotspots` | GET | 读取缓存或显式刷新热点题材 |
 | `/api/v1/screening/hotspots/{topic}` | GET | 返回题材路线、成分股与核心股；`include_search=true` 时按需搜索近期消息 |
 | `/api/v1/screening/screen/check` | POST | 用调用方提供的单条快照，逐项检查策略硬过滤条件；不抓取行情 |
@@ -61,9 +61,11 @@ SCREENING_EASTMONEY_JITTER_SEC=0.3
 
 后台任务使用 `report_type=screening_screen`，Web 会保存活动任务 ID，并在页面恢复时继续轮询。任务状态会分别提示全市场快照、候选上下文、LLM 重排、最终评分和新闻事件增强等阶段；完成后的结果同时写入 DSA 数据库，因此服务重启后仍可按 `run_id` 查询。新运行的同步/后台响应及历史详情保留 `strategy_version`、`strategy_category` 和 `effective_factor_weights`，记录执行时的策略版本、类别和实际归一化因子权重；旧记录不回填，也不依据升级后的策略文件改写历史。
 
+`/api/v1/screening/strategies` 返回目录中每条策略当前的有效归一化权重 `factor_weights`（由评分器 `normalized_factor_weights` 推导，省略零权重及评分器不识别的占位因子键，并包含未配置自定义权重时的默认组合；与每次运行持久化保存当时快照权重的 `effective_factor_weights` 相互独立—运行快照仍保留显式零权重），并跳过已停用的空白名单过滤条件以输出实际生效的 `active_filters`、日线依赖 `requires_daily_features` 与风格字段 `style`（自定义 YAML 中的 `tech_weight` 与可识别的 `factor_weights` 保持对加引号有限数字字符串及 YAML 1.1 布尔值如 `off`/`false`/`true` 转为 `0.0`/`1.0` 的兼容解析；未知或占位键如 `legacy_note`、空键仍原样保留在原始 `factor_weights` 中不报错，而在评分、目录展示和管线同分排序时被忽略。评分回退区分两种情形：未配置或空 `factor_weights` 时按 `tech_weight` 推导五因子默认权重并保留默认同分因子排序；仅配置未知占位键或有效权重和 `<= 0` 的非空 `factor_weights` 时，评分器沿用内置等偏重回退 `value 0.4 / liquidity 0.2 / momentum 0.2 / activity 0.2` 且管线同分排序保持按 `screen_score` 与股票代码升序；当策略已显式配置非空 `factor_weights` 时，未使用到的遗留非法或超界溢出 `tech_weight` 会回退默认值 `0.35`，而其余不可解析、非有限或超界溢出权重及异常策略文件会在单文件加载阶段被记录并隔离，不阻断同目录其他正常策略）。Web 选股页据此展示策略因子权重画像，并支持按代码/名称/行业与风险等级过滤候选、严格按显式纯因子综合分（`screenScore`，区别于混排终分 `score`；缺少 `screenScore` 的历史或旧候选稳定排在有分候选之后，整批均缺少时保留原序）、AI 评分、涨跌幅或单因子排序、最多 3 只候选横向对比及按当前可见顺序导出防公式注入 CSV（缺少 `screenScore` 时在 CSV 纯因子综合分列留空，不回填 `score`）。
+
 两个候选入口都要求开启 `SCREENING_ENABLED`，关闭时返回 HTTP 403。`run_id` 对应的历史记录缺失时返回 HTTP 404。晋升响应中的 `added` 列出本次新增代码，`already_present` 列出已有代码。晋升保留已登记指数的身份，美股类别股以 `BRK.B` 形式写入自选，`BAC-PL` 等带两字母后缀的 Yahoo 代码保留连字符。首页可直接批量分析含旧格式 `BRK-B` 的自选。Web 和桌面端的自选操作按资产身份区分同码指数和个股，包括使用旧 `.SS` 后缀的上证指数。共用配置文件的 API worker 通过相邻的锁文件串行校验和写入，配置文件所在目录需可写。晋升或首页编辑遇到版本冲突会重新读取自选，最多尝试 4 次，持续冲突时返回 HTTP 409。
 
-两个入口都可在 JSON 请求体中指定 `top_n`。`analyze-top` 还接受 `report_type`，默认 `detailed`，也可选择 `simple`、`full` 或 `brief`。接口返回 HTTP 200 时仍需检查逐股结果。用 `submitted` 中的 `task_id` 轮询 `GET /api/v1/analysis/status/{task_id}`。`duplicates` 列出已有活动任务的候选，`failed` 列出提交失败的候选和错误。`failed` 非空时 `ok` 为 `false`，已提交任务继续运行。
+两个入口都可在 JSON 请求体中指定 `top_n`。`analyze-top` 还接受 `report_type`，默认 `detailed`，也可选择 `simple`、`full` 或 `brief`，并优先复用该次选股运行持久化保存的 `analysis_skills` 快照（去重并按已安装技能校验；显式为空时保持 `skills=None`，不受后续策略目录修改影响，旧历史记录则兼容回退按策略名解析）。若当前部署显式关闭 Agent（`AGENT_MODE=false`）或仅配置普通文本生成通道（如 Hermes-only / 本地 CLI 生成后端），深度分析会自动保持普通生成链路并继续注入对应技能提示词，不会强制切换 Agent 导致失败。接口返回 HTTP 200 时仍需检查逐股结果。用 `submitted` 中的 `task_id` 轮询 `GET /api/v1/analysis/status/{task_id}`。`duplicates` 列出已有活动任务的候选，`failed` 列出提交失败的候选和错误。`failed` 非空时 `ok` 为 `false`，已提交任务继续运行。
 
 ## 单股条件检查（提供快照）
 
@@ -166,7 +168,7 @@ DSA 中存在两类用途不同的策略文件：
 | `src/services/screening/strategies/*.yaml` | 从全市场筛出哪些候选 | `src/services/screening/strategy.py` | 快照过滤、因子评分、风险和排序 |
 | `strategies/*.yaml` | 对单只股票如何分析和形成结论 | `src/agent/skills/base.py` | DSA Agent/报告分析 |
 
-即使 `shrink_pullback`、`volume_breakout` 同名，两者也使用不同目录、Schema 和 loader，不会相互覆盖。筛选策略可通过 `analysis_skills` 声明下一阶段建议使用的分析 skill；Web 的“进一步深度分析”会显式携带这些 skill。未声明映射的筛选策略继续使用用户当前选择或默认分析策略，不做含义不可靠的强行映射。
+即使 `shrink_pullback`、`volume_breakout` 同名，两者也使用不同目录、Schema 和 loader，不会相互覆盖。筛选策略可通过 `analysis_skills` 声明下一阶段建议使用的分析 skill；每次选股运行都会在持久化结果中固化当次去重后的 `analysis_skills` 快照，供 Web 的“进一步深度分析”、`POST /api/v1/screening/runs/{run_id}/analyze-top` 批量分析及后置 `dsa` 分析器一致复用，避免后续修改策略目录导致同一运行漂移；执行端会自动过滤未安装的技能 ID，并在无可用 Agent 工具路由或显式 `AGENT_MODE=false` 时自动保持普通生成链路继续应用技能提示词。未声明映射的自定义筛选策略继续使用用户当前选择或默认分析策略，不做含义不可靠的强行映射。
 
 ## DSA 原生能力复用
 

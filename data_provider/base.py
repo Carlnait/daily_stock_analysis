@@ -14,13 +14,14 @@
 3. 指数退避重试机制
 """
 
+import inspect
 import logging
 import random
 import time
 from threading import BoundedSemaphore, Event, RLock, Thread
 from abc import ABC, abstractmethod
 from contextvars import ContextVar, copy_context
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional, List, Tuple, Dict, Any
 
 import pandas as pd
@@ -150,6 +151,10 @@ def normalize_stock_code(stock_code: str) -> str:
     # while preserving explicit Yahoo suffix forms for JP/KR/TW.
     if '.' in code:
         base, suffix = code.rsplit('.', 1)
+        if suffix.upper() == 'AX':
+            if not is_suffix_market_symbol(code, "au"):
+                raise ValueError(f"Invalid ASX Yahoo symbol: {code!r}")
+            return code.upper()
         if suffix.upper() == 'T' and base.isdigit() and len(base) in (4, 5):
             return f"{base}.{suffix.upper()}"
         if suffix.upper() in ('KS', 'KQ') and base.isdigit() and len(base) == 6:
@@ -258,6 +263,8 @@ def _is_meaningful_chip_distribution(chip: Any) -> bool:
 
 def _market_tag(code: str) -> str:
     """返回市场标签: cn/us/hk/jp/kr/tw."""
+    if is_suffix_market_symbol(code, "au"):
+        return "au"
     if _is_us_market(code):
         return "us"
     if _is_hk_market(code):
@@ -450,9 +457,11 @@ class BaseFetcher(ABC):
         """
         return None
 
-    def get_concept_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
+    def get_concept_rankings(self, n: int = 5, *, specific_themes: bool = False) -> Optional[Tuple[List[Dict], List[Dict]]]:
         """
         获取概念/题材涨跌榜。
+
+        specific_themes 为 True 时，在截取榜单前排除宽泛分类和方向不符的条目。
 
         Returns:
             Tuple: (领涨概念列表, 领跌概念列表)
@@ -538,12 +547,15 @@ class BaseFetcher(ABC):
             
             # Step 2: 标准化列名
             df = self._normalize_data(raw_df, stock_code)
+            preserved_attrs = dict(getattr(df, "attrs", {}))
             
             # Step 3: 数据清洗
             df = self._clean_data(df)
             
             # Step 4: 计算技术指标
             df = self._calculate_indicators(df)
+            if preserved_attrs:
+                df.attrs.update(preserved_attrs)
 
             elapsed = time.time() - request_start
             logger.info(
@@ -661,9 +673,9 @@ class DataFetcherManager:
         "MiaoxiangFetcher": set(),
         "PytdxFetcher": {"cn"},
         "BaostockFetcher": {"cn"},
-        "YfinanceFetcher": {"cn", "hk", "us", "jp", "kr", "tw"},
+        "YfinanceFetcher": {"cn", "hk", "us", "jp", "kr", "tw", "au"},
         "LongbridgeFetcher": {"hk", "us"},
-        "FutuFetcher": {"hk"},
+        "FutuFetcher": {"hk", "cn", "us"},
         "FinnhubFetcher": {"us"},
         "AlphaVantageFetcher": {"us"},
     }
@@ -689,7 +701,7 @@ class DataFetcherManager:
     _CONCEPT_RANKINGS_CACHE_TTL_SECONDS = 300.0
     _CONCEPT_RANKINGS_EMPTY_CACHE_TTL_SECONDS = 30.0
     _concept_rankings_cache_lock = RLock()
-    _concept_rankings_cache: Dict[int, Tuple[float, List[Dict], List[Dict]]] = {}
+    _concept_rankings_cache: Dict[Tuple[int, bool], Tuple[float, List[Dict], List[Dict]]] = {}
     # Analysis pipelines can create fresh managers while an earlier request is
     # still running. Quarantine only explicitly keyed provider operations, and
     # only after timeout; healthy concurrent calls keep their existing behavior.
@@ -837,7 +849,7 @@ class DataFetcherManager:
         skipped: List[str] = []
         for fetcher in fetchers:
             supported = cls._DAILY_MARKET_FETCHER_SUPPORT.get(fetcher.name)
-            if supported is not None and market not in supported:
+            if (market == "au" and supported is None) or (supported is not None and market not in supported):
                 skipped.append(fetcher.name)
             else:
                 kept.append(fetcher)
@@ -1633,18 +1645,61 @@ class DataFetcherManager:
             # Best-effort cleanup during interpreter shutdown.
             pass
 
-    def _get_fundamental_cache_key(self, stock_code: str, budget_seconds: Optional[float] = None) -> str:
-        """生成基本面缓存 key（包含预算分桶以避免低预算结果污染高预算请求）。"""
+    @staticmethod
+    def _get_market_today(market: str) -> date:
+        """Return the current calendar date in the target market's local timezone."""
+        try:
+            from src.core.trading_calendar import get_market_now
+
+            return get_market_now(market).date()
+        except Exception:
+            if market == "cn":
+                return datetime.now(timezone(timedelta(hours=8))).date()
+            return datetime.now().date()
+
+    def _call_fundamental_bundle(
+        self,
+        stock_code: str,
+        *,
+        reference_date: date,
+    ) -> Any:
+        fn = self._fundamental_adapter.get_fundamental_bundle
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_ref_date = "reference_date" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_ref_date = False
+        if accepts_ref_date:
+            return fn(stock_code, reference_date=reference_date)
+        return fn(stock_code)
+
+    def _get_fundamental_cache_key(
+        self,
+        stock_code: str,
+        budget_seconds: Optional[float] = None,
+        *,
+        market_date: Optional[date] = None,
+    ) -> str:
+        """生成基本面缓存 key（包含市场日期与预算分桶，避免跨市场日倒计时陈旧与低预算污染高预算请求）。"""
         normalized_code = normalize_stock_code(stock_code)
+        if isinstance(market_date, datetime):
+            resolved_date = market_date.date()
+        elif isinstance(market_date, date):
+            resolved_date = market_date
+        else:
+            resolved_date = self._get_market_today(_market_tag(normalized_code))
+        date_token = resolved_date.isoformat()
         if budget_seconds is None:
-            return f"{normalized_code}|budget=default"
+            return f"{normalized_code}|date={date_token}|budget=default"
         try:
             budget = max(0.0, float(budget_seconds))
         except (TypeError, ValueError):
             budget = 0.0
         # 100ms bucket to balance cache reuse and scenario isolation.
         budget_bucket = int(round(budget * 10))
-        return f"{normalized_code}|budget={budget_bucket}"
+        return f"{normalized_code}|date={date_token}|budget={budget_bucket}"
 
     def _prune_fundamental_cache(self, ttl_seconds: int, max_entries: int) -> None:
         """Prune expired and overflow fundamental cache items."""
@@ -2043,7 +2098,7 @@ class DataFetcherManager:
         is_jp = (not is_us) and (not is_hk) and _is_jp_market(stock_code)
         is_kr = (not is_us) and (not is_hk) and _is_kr_market(stock_code)
         is_tw = (not is_us) and (not is_hk) and _is_tw_market(stock_code)
-        market = "us" if is_us else "hk" if is_hk else "jp" if is_jp else "kr" if is_kr else "tw" if is_tw else "cn"
+        market = _market_tag(stock_code)
         if market != "cn":
             fetchers = self._filter_daily_fetchers_for_market(fetchers, market)
         fetchers = self._filter_fetchers_by_capability(fetchers, capability="daily_data")
@@ -2070,6 +2125,11 @@ class DataFetcherManager:
                 source_order = ["LongbridgeFetcher", "FinnhubFetcher", "AlphaVantageFetcher", "YfinanceFetcher"]
             else:
                 source_order = ["FinnhubFetcher", "AlphaVantageFetcher", "YfinanceFetcher", "LongbridgeFetcher"]
+            # Futu(OpenD) 只在已配置 endpoint 时进入美股日 K 链路，且不占用锚定首位：
+            # 它的位置由 FUTU_PRIORITY(默认 2) 与其它源的数值优先级共同决定，
+            # 未配置 OpenD 的存量用户(如仅 Longbridge+YFinance)链路完全不变。
+            if not is_us_index and self._futu_realtime_enabled():
+                source_order.append("FutuFetcher")
             # 消费各数据源当前优先级(含 *_PRIORITY 环境变量):默认优先级与内置链路一致,
             # 单项调整(如 YFINANCE_PRIORITY=0)即时生效;指数/Longbridge preferred 的锚定首选不被普通优先级覆盖
             pin_first = bool(is_us_index or prefer_lb)
@@ -2473,6 +2533,16 @@ class DataFetcherManager:
         }
         return mapping.get(fetcher_name, fetcher_name.replace("Fetcher", "").lower())
 
+    @staticmethod
+    def _futu_realtime_enabled() -> bool:
+        """True when Futu OpenD is configured (and importable)."""
+        try:
+            from data_provider.futu_fetcher import FutuFetcher
+
+            return bool(FutuFetcher.has_configured_endpoint())
+        except Exception:  # noqa: BLE001 - fail closed: treat futu as disabled
+            return False
+
     def _enrich_realtime_quote(
         self,
         quote,
@@ -2567,8 +2637,9 @@ class DataFetcherManager:
         is_kr = (not is_us) and (not is_hk) and _is_kr_market(stock_code)
         is_tw = (not is_us) and (not is_hk) and _is_tw_market(stock_code)
 
-        if is_jp or is_kr or is_tw:
-            market_label = "JP" if is_jp else "KR" if is_kr else "TW"
+        is_au = is_suffix_market_symbol(stock_code, "au")
+        if is_jp or is_kr or is_tw or is_au:
+            market_label = "AU" if is_au else "JP" if is_jp else "KR" if is_kr else "TW"
             quote = self._try_fetcher_quote(stock_code, "YfinanceFetcher", **target_kwargs)
             if quote is not None:
                 logger.info(f"[realtime quote] {market_label} {stock_code} fetched (source: YfinanceFetcher)")
@@ -2583,11 +2654,60 @@ class DataFetcherManager:
         if is_us or is_hk:
             prefer_lb = self._longbridge_preferred() and not is_us_index
             if is_us:
-                primary_src = "LongbridgeFetcher" if prefer_lb else "YfinanceFetcher"
+                # 美股实时候选链同样由“数值优先级”决定，规则与日 K 一致：
+                #   - Longbridge preferred 时 Longbridge 锚定首位(pin_first)
+                #   - 其余成员(另一条 YFinance/Longbridge 主链源，以及仅在已配置
+                #     OpenD 时参与的 Futu)按各源当前 priority 排序
+                # 因此 FUTU_PRIORITY 对日 K 与实时行情同样生效：把它调大后 Futu
+                # 不会抢在 YFinance/Longbridge 之前成为美股实时主源。
+                anchor_src = "LongbridgeFetcher" if prefer_lb else "YfinanceFetcher"
+                us_candidates = self._us_realtime_source_order(
+                    prefer_lb=prefer_lb, is_us_index=is_us_index
+                )
                 secondary_src = "YfinanceFetcher" if prefer_lb else "LongbridgeFetcher"
-                market_label = "US index" if is_us_index else "US"
-                primary_kw: dict = {}
                 secondary_kw: dict = {}
+                market_label = "US index" if is_us_index else "US"
+
+                primary_quote = None
+                fallback_from = None
+                for src_name in us_candidates:
+                    candidate = self._try_fetcher_quote(
+                        stock_code, src_name, **target_kwargs
+                    )
+                    if candidate is not None and src_name == "FutuFetcher":
+                        # Futu 快照可能过期：过期即丢弃并继续下一源，
+                        # 避免过期快照压住更新的报价。
+                        probe = self._enrich_realtime_quote(
+                            candidate,
+                            realtime_cache_ttl=getattr(config, "realtime_cache_ttl", None),
+                        )
+                        if getattr(probe, "is_stale", False):
+                            logger.info(
+                                "[realtime quote] US %s futu snapshot stale (%ss), falling back",
+                                stock_code,
+                                getattr(probe, "stale_seconds", None),
+                            )
+                            candidate = None
+                    if candidate is None:
+                        if fallback_from is None:
+                            fallback_from = self._realtime_fetcher_token(src_name)
+                        logger.info(
+                            "[realtime quote] %s %s source %s unusable, falling back",
+                            market_label,
+                            stock_code,
+                            src_name,
+                        )
+                        continue
+                    primary_quote = candidate
+                    logger.info(
+                        "[realtime quote] %s %s fetched (source: %s)",
+                        market_label,
+                        stock_code,
+                        src_name,
+                    )
+                    break
+                if primary_quote is None and fallback_from is None:
+                    fallback_from = self._realtime_fetcher_token(anchor_src)
             else:
                 hk_priority = [
                     source.strip().lower()
@@ -2660,11 +2780,6 @@ class DataFetcherManager:
                 if log_final_failure:
                     logger.info("[realtime quote] HK %s no available data source", stock_code)
                 return None
-            primary_token = self._realtime_fetcher_token(primary_src, **primary_kw)
-            primary_quote = self._try_fetcher_quote(stock_code, primary_src, **primary_kw, **target_kwargs)
-            fallback_from = primary_token if primary_quote is None else None
-            if primary_quote is not None:
-                logger.info(f"[realtime quote] {market_label} {stock_code} fetched (source: {primary_src})")
             # US index quotes are YFinance-only. Longbridge accepts index-like
             # symbols syntactically, but does not provide the index quote
             # contract used by this manager, so it must not be used as either
@@ -2769,6 +2884,19 @@ class DataFetcherManager:
                             operation="get_realtime_quote",
                         )
                         quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', raw_stock_code or stock_code)
+
+                elif source == "futu":
+                    fetcher = self._get_fetcher_by_name("FutuFetcher", capability="realtime_quote")
+                    if fetcher is not None and hasattr(fetcher, 'get_realtime_quote'):
+                        record_provider_run_started(
+                            data_type="realtime_quote",
+                            provider=fetcher.name,
+                            operation="get_realtime_quote",
+                        )
+                        # Pass the normalized code (bare 6 digits) so a request for
+                        # SH600519 / 600519.SS hits the same Futu symbol as 600519,
+                        # matching the daily-K path.
+                        quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', stock_code)
 
                 provider_name = fetcher.name if fetcher is not None else source
                 if analysis_target is not None and quote is not None and not self._quote_matches_target(quote, analysis_target):
@@ -2917,6 +3045,25 @@ class DataFetcherManager:
             return [pinned] + sorted(rest, key=lambda name: priority_by_name.get(name, 10 ** 9))
         return sorted(source_order, key=lambda name: priority_by_name.get(name, 10 ** 9))
 
+    def _us_realtime_source_order(self, *, prefer_lb: bool, is_us_index: bool) -> List[str]:
+        """美股实时行情候选顺序，与日 K 共用同一套数值优先级规则。
+
+        - Longbridge preferred（且非指数）时 Longbridge 锚定首位；
+        - 其余成员（另一条 YFinance/Longbridge 主链源，以及仅在已配置 OpenD
+          时参与的 Futu）按各 fetcher.priority 稳定排序；
+        - 美股指数只走 YFinance，不引入其它源。
+        """
+        anchor_src = "LongbridgeFetcher" if prefer_lb else "YfinanceFetcher"
+        order = [anchor_src]
+        if not is_us_index:
+            order.append("YfinanceFetcher" if prefer_lb else "LongbridgeFetcher")
+            if self._futu_realtime_enabled():
+                order.append("FutuFetcher")
+        # 与美股日 K 相同：只有 Longbridge preferred 的锚定首位不受普通
+        # priority 覆盖；其余情况全部按当前数值优先级排序，FUTU_PRIORITY
+        # 因此对实时行情同样生效。
+        return self._order_us_sources_by_priority(order, pin_first=bool(prefer_lb))
+
     def _longbridge_preferred(self, capability: str = "realtime_quote") -> bool:
         """Return True when Longbridge keys are configured and available.
 
@@ -3050,6 +3197,11 @@ class DataFetcherManager:
         """
         # Normalize code (strip SH/SZ prefix etc.)
         stock_code = normalize_stock_code(stock_code)
+
+        # Current chip-distribution providers are CN-only. Never submit an
+        # Australian symbol to a provider that may strip or misread its suffix.
+        if is_suffix_market_symbol(stock_code, "au"):
+            return None
 
         from .realtime_types import get_chip_circuit_breaker
         from src.config import get_config
@@ -3211,7 +3363,7 @@ class DataFetcherManager:
         # 3. 依次尝试各个数据源
         upper_code = stock_code.strip().upper()
         market = "us" if upper_code.endswith(_US_EXCHANGE_SUFFIXES) else _market_tag(upper_code)
-        _US_CAPABLE_FETCHERS = {"YfinanceFetcher", "LongbridgeFetcher", "FinnhubFetcher", "AlphaVantageFetcher"}
+        _US_CAPABLE_FETCHERS = {"YfinanceFetcher", "LongbridgeFetcher", "FutuFetcher", "FinnhubFetcher", "AlphaVantageFetcher"}
         for fetcher in self._get_fetchers_snapshot():
             if not hasattr(fetcher, 'get_stock_name'):
                 continue
@@ -3220,7 +3372,10 @@ class DataFetcherManager:
                     continue
             elif market != "cn":
                 supported_markets = self._DAILY_MARKET_FETCHER_SUPPORT.get(fetcher.name)
-                if supported_markets is not None and market not in supported_markets:
+                # ASX names come only from fetchers that declare AU support.
+                if (market == "au" and supported_markets is None) or (
+                    supported_markets is not None and market not in supported_markets
+                ):
                     continue
             if not self._is_fetcher_available(fetcher, capability="stock_name"):
                 continue
@@ -3436,6 +3591,8 @@ class DataFetcherManager:
                     logger.warning(f"[TickFlowFetcher] failed to fetch index quotes: {e}")
 
         for fetcher in self._fetchers:
+            if region == "au" and fetcher.name != "YfinanceFetcher":
+                continue
             if region == "cn" and fetcher.name == "TickFlowFetcher":
                 continue
             try:
@@ -3484,12 +3641,17 @@ class DataFetcherManager:
                     e,
                 )
 
-        for fetcher in self._fetchers:
+        # Tencent needs a full-market fan-out. Always try the existing stats
+        # providers first, even if TENCENT_PRIORITY promotes its daily K-lines.
+        for fetcher in sorted(self._fetchers, key=lambda source: source.name == "TencentFetcher"):
             if fetcher.name == "TickFlowFetcher":
                 continue
             started_at = time.monotonic()
             try:
-                data = fetcher.get_market_stats(**stats_kwargs)
+                if purpose == "market_sentiment" and fetcher.name == "TencentFetcher":
+                    data = fetcher.get_market_stats(**stats_kwargs, require_close=True)
+                else:
+                    data = fetcher.get_market_stats(**stats_kwargs)
                 elapsed = time.monotonic() - started_at
                 if data:
                     logger.info(
@@ -4097,7 +4259,10 @@ class DataFetcherManager:
 
         cache_ttl = int(config.fundamental_cache_ttl_seconds)
         cache_max_entries = max(0, int(getattr(config, "fundamental_cache_max_entries", 256)))
-        cache_key = self._get_fundamental_cache_key(stock_code, stage_timeout)
+        market_today = self._get_market_today(market)
+        cache_key = self._get_fundamental_cache_key(
+            stock_code, stage_timeout, market_date=market_today
+        )
         if cache_ttl > 0:
             self._prune_fundamental_cache(cache_ttl, cache_max_entries)
             with self._fundamental_cache_lock:
@@ -4442,7 +4607,7 @@ class DataFetcherManager:
         stock_code = normalize_stock_code(stock_code)
         market = _market_tag(stock_code)
         is_etf = _is_etf_code(stock_code)
-        if market in {"us", "hk", "jp", "kr", "tw"}:
+        if market in {"us", "hk", "jp", "kr", "tw", "au"}:
             return self._build_offshore_fundamental_context(
                 stock_code,
                 market=market,
@@ -4460,7 +4625,10 @@ class DataFetcherManager:
 
         cache_ttl = int(config.fundamental_cache_ttl_seconds)
         cache_max_entries = max(0, int(getattr(config, "fundamental_cache_max_entries", 256)))
-        cache_key = self._get_fundamental_cache_key(stock_code, stage_timeout)
+        market_today = self._get_market_today(market)
+        cache_key = self._get_fundamental_cache_key(
+            stock_code, stage_timeout, market_date=market_today
+        )
         if cache_ttl > 0:
             self._prune_fundamental_cache(cache_ttl, cache_max_entries)
             with self._fundamental_cache_lock:
@@ -4537,7 +4705,7 @@ class DataFetcherManager:
         else:
             bundle_timeout = min(fetch_timeout, remaining_seconds)
             bundle_payload, bundle_err_msg, bundle_ms = self._run_with_retry(
-                lambda: self._fundamental_adapter.get_fundamental_bundle(stock_code),
+                lambda: self._call_fundamental_bundle(stock_code, reference_date=market_today),
                 bundle_timeout,
                 "fundamental_bundle",
                 quarantine_key=("akshare", "fundamental_bundle"),
@@ -4824,8 +4992,7 @@ class DataFetcherManager:
             "capital_flow",
             quarantine_key=("akshare", "capital_flow"),
         )
-        adapter_failed = not isinstance(payload, dict)
-        if adapter_failed:
+        if not isinstance(payload, dict):
             payload = {
                 "status": "failed",
                 "stock_flow": {},
@@ -4844,15 +5011,18 @@ class DataFetcherManager:
         if isinstance(stock_flow, dict):
             has_stock_flow = any(v is not None for v in stock_flow.values())
         has_sector_rankings = bool(sector_rankings.get("top")) or bool(sector_rankings.get("bottom"))
-        if adapter_failed and not has_stock_flow and not has_sector_rankings:
+        adapter_status = str(payload.get("status", "not_supported"))
+        merged_errors = list(payload.get("errors", []))
+        if err and err not in merged_errors:
+            merged_errors.append(err)
+        if adapter_status == "failed" and not has_stock_flow and not has_sector_rankings:
             # 主适配器失败且无补充数据源可用：保持原 failed 语义
             return self._build_fundamental_block(
                 "failed",
                 {},
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": cost_ms}],
-                list(payload.get("errors", [])),
+                merged_errors,
             )
-        adapter_status = str(payload.get("status", "not_supported"))
         if has_stock_flow or has_sector_rankings:
             capital_flow_status = "ok"
         elif adapter_status == "not_supported":
@@ -4872,7 +5042,7 @@ class DataFetcherManager:
                 capital_flow_status,
                 cost_ms,
             ),
-            list(payload.get("errors", [])) + ([err] if err else []),
+            merged_errors,
         )
 
     def get_dragon_tiger_context(self, stock_code: str, budget_seconds: Optional[float] = None) -> Dict[str, Any]:
@@ -5063,7 +5233,7 @@ class DataFetcherManager:
         with cls._concept_rankings_cache_lock:
             cls._concept_rankings_cache.clear()
 
-    def get_concept_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
+    def get_concept_rankings(self, n: int = 5, *, specific_themes: bool = False) -> Tuple[List[Dict], List[Dict]]:
         """获取概念/题材涨跌榜（自动切换数据源）。"""
         try:
             normalized_n = int(n)
@@ -5074,9 +5244,11 @@ class DataFetcherManager:
 
         last_error = ""
         now = time.monotonic()
+        cache_key = (normalized_n, specific_themes)
+        ranking_options = {"specific_themes": True} if specific_themes else {}
 
         with self.__class__._concept_rankings_cache_lock:
-            cached = self.__class__._concept_rankings_cache.get(normalized_n)
+            cached = self.__class__._concept_rankings_cache.get(cache_key)
             if cached and cached[0] > now:
                 logger.debug("[concept rankings] shared cache hit n=%s", normalized_n)
                 return self._copy_ranking_rows(cached[1]), self._copy_ranking_rows(cached[2])
@@ -5085,7 +5257,7 @@ class DataFetcherManager:
             bottom: List[Dict] = []
             for fetcher in self._get_fetchers_snapshot():
                 try:
-                    data = fetcher.get_concept_rankings(normalized_n)
+                    data = fetcher.get_concept_rankings(normalized_n, **ranking_options)
                     if data and (data[0] or data[1]):
                         top = data[0] or []
                         bottom = data[1] or []
@@ -5107,12 +5279,22 @@ class DataFetcherManager:
             )
             cached_top = self._copy_ranking_rows(top)
             cached_bottom = self._copy_ranking_rows(bottom)
-            self.__class__._concept_rankings_cache[normalized_n] = (
+            self.__class__._concept_rankings_cache[cache_key] = (
                 time.monotonic() + ttl,
                 cached_top,
                 cached_bottom,
             )
             return self._copy_ranking_rows(cached_top), self._copy_ranking_rows(cached_bottom)
+
+    def get_board_movers_sample_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
+        """Load the board-movers sample separately from official concept rankings."""
+        for fetcher in self._get_fetchers_snapshot():
+            fetch = getattr(fetcher, "get_board_movers_sample_rankings", None)
+            if fetch is not None:
+                data = fetch(n)
+                if data:
+                    return data
+        return [], []
 
     def get_hot_stocks(self, n: int = 10) -> List[Dict[str, Any]]:
         """获取市场人气股榜（自动切换数据源）。"""

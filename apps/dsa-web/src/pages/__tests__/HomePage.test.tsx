@@ -1,13 +1,15 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Router } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { analysisApi, DuplicateTaskError } from '../../api/analysis';
 import { agentApi } from '../../api/agent';
 import { historyApi } from '../../api/history';
 import { systemConfigApi } from '../../api/systemConfig';
 import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
+import { UiLanguageToggle } from '../../components/i18n/UiLanguageToggle';
 import { useTaskStream } from '../../hooks/useTaskStream';
 import { useStockPoolStore } from '../../stores';
+import type { TaskStatus } from '../../types/analysis';
 import type { RunFlowSnapshot } from '../../types/runFlow';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
@@ -32,6 +34,8 @@ vi.mock('../../api/history', () => ({
     getDiagnostics: vi.fn(),
     getRecordFlow: vi.fn(),
     getStockBarList: vi.fn().mockResolvedValue({ total: 0, items: [] }),
+    // issue #1661：历史区日期回看面板的当日列表接口
+    getDaily: vi.fn().mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] }),
     deleteByCode: vi.fn(),
   },
 }));
@@ -254,6 +258,9 @@ describe('HomePage', () => {
       copyText: 'data_status: unknown',
     });
     vi.mocked(historyApi.getRecordFlow).mockResolvedValue(runFlowSnapshot);
+    // issue #1661：vi.clearAllMocks 不重置 mockResolvedValue，按日列表的共享 mock
+    // 需在每个用例前回到空列表，避免上一用例设置的当日行泄漏到后续用例。
+    vi.mocked(historyApi.getDaily).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
     vi.mocked(analysisApi.getTaskFlow).mockResolvedValue(runFlowSnapshot);
     vi.mocked(systemConfigApi.getSetupStatus).mockResolvedValue({
       isComplete: true,
@@ -346,7 +353,8 @@ describe('HomePage', () => {
     expect(await screen.findByText('开始分析')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '开始分析', level: 3 })).toBeInTheDocument();
     expect(screen.getByText('输入股票代码进行分析，或从左侧选择历史报告查看。')).toBeInTheDocument();
-    expect(screen.getByText('暂无个股记录')).toBeInTheDocument();
+    // issue #1661：历史区空态来自日期回看面板（该日期无记录引导）
+    expect(screen.getByText('该日期没有分析记录')).toBeInTheDocument();
   });
 
   it('opens the run-flow drawer from an active task in TaskPanel', async () => {
@@ -415,20 +423,8 @@ describe('HomePage', () => {
     expect(screen.getByText('贵州茅台 历史运行流')).toBeInTheDocument();
   });
 
-  it('shows market review history in the stock bar', async () => {
-    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
-      total: 1,
-      items: [{
-        id: 11,
-        stockCode: 'AAPL',
-        stockName: 'Apple',
-        reportType: 'detailed',
-        sentimentScore: 72,
-        operationAdvice: '观察',
-        analysisCount: 2,
-        lastAnalysisTime: '2026-03-19T08:00:00Z',
-      }],
-    });
+  it('opens a daily history report by record id from the date view (issue #1661)', async () => {
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
     vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
       if (params.reportType === 'market_review') {
         return Promise.resolve({
@@ -445,6 +441,63 @@ describe('HomePage', () => {
         items: [],
       });
     });
+    vi.mocked(historyApi.getDaily).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{
+        id: 11,
+        code: '600519',
+        name: '贵州茅台',
+        reportType: 'detailed',
+        sentimentScore: 82,
+        sentimentLabel: '极度乐观',
+        operationAdvice: '持有',
+        action: 'hold' as const,
+        actionLabel: '持有',
+        trendPrediction: null,
+        isLatest: true,
+        analysisCount: 1,
+        createdAt: '2026-03-18T08:00:00Z',
+      }],
+    });
+    vi.mocked(historyApi.getDetail).mockResolvedValue(historyReport);
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    // 日期回看列表展示当日每股最新结果
+    const row = await screen.findByTestId('daily-history-row-11');
+    expect(row.textContent).toContain('贵州茅台');
+
+    // 点击行 → 按记录 ID 加载当时那份报告（spec 2）
+    fireEvent.click(row);
+    expect(await screen.findByText('趋势维持强势')).toBeInTheDocument();
+    expect(historyApi.getDetail).toHaveBeenCalledWith(11);
+  });
+
+  it('keeps the saved market review reachable from the daily history view (issue #1661)', async () => {
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 10,
+          items: [marketReviewHistoryItem],
+        });
+      }
+      return Promise.resolve({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+      });
+    });
+    vi.mocked(historyApi.getDaily).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
     vi.mocked(historyApi.getDetail).mockResolvedValue(marketReviewHistoryReport);
 
     render(
@@ -453,21 +506,135 @@ describe('HomePage', () => {
       </MemoryRouter>,
     );
 
-    expect(await screen.findByRole('button', { name: /MARKET/ })).toBeInTheDocument();
-    const newerStockButton = await screen.findByRole('button', { name: /AAPL/ });
-    const marketButton = await screen.findByRole('button', { name: /MARKET/ });
-    expect(newerStockButton.compareDocumentPosition(marketButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.queryByText('大盘复盘历史')).not.toBeInTheDocument();
-    expect(historyApi.getList).toHaveBeenCalledWith({
-      stockCode: 'MARKET',
-      reportType: 'market_review',
-      page: 1,
-      limit: 10,
-    });
-
-    fireEvent.click(await screen.findByRole('button', { name: /MARKET/ }));
-
+    // OR-COM-91cc3feb：首页历史区不再注入 MARKET 行后，大盘复盘入口必须
+    // 迁移到日期回看面板，最近一份复盘仍可一键打开
+    const entry = await screen.findByTestId('daily-history-market-entry-2');
+    fireEvent.click(entry);
     expect(await screen.findByText('大盘复盘摘要')).toBeInTheDocument();
+    expect(historyApi.getDetail).toHaveBeenCalledWith(2);
+  });
+
+  it('preserves the selected daily date across mobile drawer close/reopen (issue #1661)', async () => {
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(historyApi.getDaily).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{
+        id: 11,
+        code: '600519',
+        name: '贵州茅台',
+        reportType: 'detailed',
+        sentimentScore: 82,
+        sentimentLabel: '极度乐观',
+        operationAdvice: '持有',
+        action: 'hold' as const,
+        actionLabel: '持有',
+        trendPrediction: null,
+        isLatest: true,
+        analysisCount: 1,
+        createdAt: '2026-03-18T08:00:00Z',
+      }],
+    });
+    vi.mocked(historyApi.getDetail).mockResolvedValue(historyReport);
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    // 选择昨天并等待列表加载
+    fireEvent.change(screen.getAllByTestId('daily-history-date-input')[0], { target: { value: '2026-05-18' } });
+    await screen.findByTestId('daily-history-row-11');
+
+    // 打开手机抽屉：第二实例受控同步同一日期
+    fireEvent.click(screen.getByRole('button', { name: '历史记录' }));
+    const inputsWhileOpen = screen.getAllByTestId('daily-history-date-input');
+    expect(inputsWhileOpen).toHaveLength(2);
+    expect(inputsWhileOpen.every((input) => (input as HTMLInputElement).value === '2026-05-18')).toBe(true);
+
+    // 点击抽屉中的行打开报告 → 抽屉关闭卸载
+    const drawerRows = screen.getAllByTestId('daily-history-row-11');
+    fireEvent.click(drawerRows[drawerRows.length - 1]);
+    await waitFor(() => expect(screen.getAllByTestId('daily-history-date-input')).toHaveLength(1));
+
+    // 重新打开抽屉：日期必须仍是所选日期（修复前回到今天，OR-COR-278fd558）
+    fireEvent.click(screen.getByRole('button', { name: '历史记录' }));
+    const inputsAfterReopen = screen.getAllByTestId('daily-history-date-input');
+    expect(inputsAfterReopen.every((input) => (input as HTMLInputElement).value === '2026-05-18')).toBe(true);
+  });
+
+  it('restores the daily list scroll position and scrolls the drawer own row on mobile reopen (issue #1661)', async () => {
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(historyApi.getDaily).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{
+        id: 11,
+        code: '600519',
+        name: '贵州茅台',
+        reportType: 'detailed',
+        sentimentScore: 82,
+        sentimentLabel: '极度乐观',
+        operationAdvice: '持有',
+        action: 'hold' as const,
+        actionLabel: '持有',
+        trendPrediction: null,
+        isLatest: true,
+        analysisCount: 1,
+        createdAt: '2026-03-18T08:00:00Z',
+      }],
+    });
+    // 报告详情的 id 与当日行一致，抽屉重开后才有「当前报告行」可定位
+    vi.mocked(historyApi.getDetail).mockResolvedValue({ ...historyReport, meta: { ...historyReport.meta, id: 11 } });
+
+    // 记录每次 scrollIntoView 的调用目标（this），不依赖 mock.instances 的版本语义
+    const scrolledTargets: Element[] = [];
+    Element.prototype.scrollIntoView = function scrollIntoView(this: Element) {
+      scrolledTargets.push(this);
+    };
+
+    try {
+      render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      // 选择昨天并等待列表加载，然后打开手机抽屉（DOM 中桌面实例在前、抽屉实例在后）
+      fireEvent.change(screen.getAllByTestId('daily-history-date-input')[0], { target: { value: '2026-05-18' } });
+      await screen.findByTestId('daily-history-row-11');
+      fireEvent.click(screen.getByRole('button', { name: '历史记录' }));
+      await waitFor(() => expect(screen.getAllByTestId('daily-history-list')).toHaveLength(2));
+      const drawerList = screen.getAllByTestId('daily-history-list')[1];
+
+      // 在抽屉里滚到首屏之外
+      drawerList.scrollTop = 480;
+      fireEvent.scroll(drawerList);
+
+      // 点行打开报告 → 抽屉关闭卸载
+      fireEvent.click(drawerList.querySelector('[data-testid="daily-history-row-11"]') as Element);
+      expect(await screen.findByText('趋势维持强势')).toBeInTheDocument();
+      await waitFor(() => expect(screen.getAllByTestId('daily-history-date-input')).toHaveLength(1));
+      scrolledTargets.length = 0;
+
+      // 重新打开历史抽屉：可见列表回到原滚动位置（OR-COR-278fd558，修复前回到顶部）
+      fireEvent.click(screen.getByRole('button', { name: '历史记录' }));
+      await waitFor(() => expect(screen.getAllByTestId('daily-history-list')).toHaveLength(2));
+      const reopenedDrawerList = screen.getAllByTestId('daily-history-list')[1];
+      await waitFor(() => expect(reopenedDrawerList.scrollTop).toBe(480));
+
+      // 滚动定位命中抽屉内的选中行，而不是 DOM 中排在前面的隐藏桌面列表那一行
+      const reopenedRow = reopenedDrawerList.querySelector('[data-testid="daily-history-row-11"]');
+      await waitFor(() => expect(scrolledTargets.length).toBeGreaterThan(0));
+      expect(scrolledTargets[scrolledTargets.length - 1]).toBe(reopenedRow);
+    } finally {
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
   });
 
   it('treats timezone-less stock-bar timestamps as Shanghai local time for watchlist pending state', async () => {
@@ -2498,31 +2665,27 @@ describe('HomePage', () => {
     expect(vi.mocked(analysisApi.getTasks).mock.calls.length).toBeGreaterThan(taskRefreshCallsBeforeSubmit);
   });
 
-  it('removes the MARKET stock bar item after deleting market review history', async () => {
-    let isMarketReviewDeleted = false;
-    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
-      total: 0,
-      items: [],
-    });
-    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
-      if (params.reportType === 'market_review') {
-        return Promise.resolve({
-          total: isMarketReviewDeleted ? 0 : 1,
-          page: 1,
-          limit: 10,
-          items: isMarketReviewDeleted ? [] : [marketReviewHistoryItem],
-        });
-      }
-      return Promise.resolve({
-        total: 0,
-        page: 1,
-        limit: 20,
-        items: [],
-      });
-    });
-    vi.mocked(historyApi.deleteByCode).mockImplementation(async () => {
-      isMarketReviewDeleted = true;
-      return { deleted: 1 };
+  it('keeps the daily date view read-only without delete entries (issue #1661)', async () => {
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getDaily).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{
+        id: 11,
+        code: '600519',
+        name: '贵州茅台',
+        reportType: 'detailed',
+        sentimentScore: 82,
+        sentimentLabel: '极度乐观',
+        operationAdvice: '持有',
+        action: 'hold' as const,
+        actionLabel: '持有',
+        trendPrediction: null,
+        isLatest: true,
+        analysisCount: 1,
+        createdAt: '2026-03-18T08:00:00Z',
+      }],
     });
 
     render(
@@ -2531,14 +2694,10 @@ describe('HomePage', () => {
       </MemoryRouter>,
     );
 
-    expect(await screen.findByRole('button', { name: /MARKET/ })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '删除 大盘复盘 历史记录' }));
-
-    await waitFor(() => {
-      expect(screen.queryByRole('button', { name: /MARKET/ })).not.toBeInTheDocument();
-    });
-    expect(historyApi.deleteByCode).toHaveBeenCalledWith('MARKET');
+    await screen.findByTestId('daily-history-row-11');
+    // 维护者 spec 2：按日回看只读，不提供「删除该股票全部历史」等写操作入口
+    expect(screen.queryByRole('button', { name: /删除 .* 历史记录/ })).not.toBeInTheDocument();
+    expect(historyApi.deleteByCode).not.toHaveBeenCalled();
   });
 
   it('surfaces duplicate task warnings from dashboard submission', async () => {
@@ -2732,6 +2891,615 @@ describe('HomePage', () => {
     expect(await screen.findByText('大盘复盘已完成')).toBeInTheDocument();
     expect(await screen.findByText('市场复盘报告示例文本')).toBeInTheDocument();
     expect(analysisApi.getStatus).toHaveBeenCalledWith('task-1');
+  });
+
+  it('keeps a completed report when the final poll resolves after the attempt limit timer', async () => {
+    let resolveFinalPoll!: (value: TaskStatus) => void;
+    const finalPoll = new Promise<TaskStatus>((resolve) => {
+      resolveFinalPoll = resolve;
+    });
+
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-final-poll',
+      });
+      vi.mocked(analysisApi.getStatus).mockImplementation(() => {
+        if (vi.mocked(analysisApi.getStatus).mock.calls.length === 120) {
+          return finalPoll;
+        }
+        return Promise.resolve({
+          taskId: 'task-final-poll',
+          status: 'processing',
+          progress: 70,
+          region: 'cn',
+        });
+      });
+
+      render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      for (let poll = 1; poll < 120; poll += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2000);
+        });
+      }
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(120);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      resolveFinalPoll({
+        taskId: 'task-final-poll',
+        status: 'completed',
+        progress: 100,
+        marketReviewReport: '临界轮询完成报告',
+        region: 'cn',
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
+      expect(screen.getByText('临界轮询完成报告')).toBeInTheDocument();
+      expect(screen.queryByText('大盘复盘超时')).not.toBeInTheDocument();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps waiting for a completed poll when an earlier final poll fails', async () => {
+    let rejectPenultimatePoll!: (error: Error) => void;
+    let resolveFinalPoll!: (value: TaskStatus) => void;
+    const penultimatePoll = new Promise<TaskStatus>((_, reject) => {
+      rejectPenultimatePoll = reject;
+    });
+    const finalPoll = new Promise<TaskStatus>((resolve) => {
+      resolveFinalPoll = resolve;
+    });
+
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-final-poll-after-error',
+      });
+      vi.mocked(analysisApi.getStatus).mockImplementation(() => {
+        const callCount = vi.mocked(analysisApi.getStatus).mock.calls.length;
+        if (callCount === 119) {
+          return penultimatePoll;
+        }
+        if (callCount === 120) {
+          return finalPoll;
+        }
+        return Promise.resolve({
+          taskId: 'task-final-poll-after-error',
+          status: 'processing',
+          progress: 70,
+          region: 'cn',
+        });
+      });
+
+      render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      for (let poll = 1; poll < 119; poll += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2000);
+        });
+      }
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(119);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(120);
+
+      await act(async () => {
+        rejectPenultimatePoll(new Error('temporary status failure'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.queryByText('大盘复盘超时')).not.toBeInTheDocument();
+
+      resolveFinalPoll({
+        taskId: 'task-final-poll-after-error',
+        status: 'completed',
+        progress: 100,
+        marketReviewReport: '失败请求后的完成报告',
+        region: 'cn',
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
+      expect(screen.getByText('失败请求后的完成报告')).toBeInTheDocument();
+      expect(screen.queryByText('大盘复盘超时')).not.toBeInTheDocument();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('displays polled market review stage message and falls back gracefully when message is absent', async () => {
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 0,
+      page: 1,
+      limit: 20,
+      items: [],
+    });
+    vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+      status: 'accepted',
+      sendNotification: true,
+      message: '大盘复盘任务已提交',
+      region: 'cn',
+      taskId: 'task-stage-1',
+    });
+    vi.mocked(analysisApi.getStatus).mockResolvedValue({
+      taskId: 'task-stage-1',
+      status: 'processing',
+      progress: 70,
+      message: '正在调用大模型生成复盘报告（等待模型响应）...',
+      region: 'cn',
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+
+    expect(await screen.findByText('大盘复盘进行中')).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        '任务状态：processing（70%）· 正在调用大模型生成复盘报告（等待模型响应）...；实际市场：cn',
+      ),
+    ).toBeInTheDocument();
+
+    unmount();
+
+    vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+      status: 'accepted',
+      sendNotification: true,
+      message: '大盘复盘任务已提交',
+      region: 'cn',
+      taskId: 'task-stage-fallback',
+    });
+    vi.mocked(analysisApi.getStatus).mockResolvedValue({
+      taskId: 'task-stage-fallback',
+      status: 'processing',
+      progress: 10,
+      region: 'cn',
+    });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+
+    expect(await screen.findByText('大盘复盘进行中')).toBeInTheDocument();
+    expect(
+      await screen.findByText('任务状态：processing（10%）；实际市场：cn'),
+    ).toBeInTheDocument();
+  });
+
+  it('ignores out-of-order overlapping market review poll responses so progress never regresses (OR-COR-7b0e3e60)', async () => {
+    const createDeferredStatus = () => {
+      let resolve!: (value: TaskStatus) => void;
+      const promise = new Promise<TaskStatus>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+      });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-ooo-progress',
+      });
+
+      const slowPoll58 = createDeferredStatus();
+      const fastPoll70 = createDeferredStatus();
+      vi.mocked(analysisApi.getStatus)
+        .mockResolvedValueOnce({
+          taskId: 'task-ooo-progress',
+          status: 'processing',
+          progress: 45,
+          message: '正在获取行业板块与概念题材榜...',
+          region: 'cn',
+        })
+        .mockReturnValueOnce(slowPoll58.promise)
+        .mockReturnValueOnce(fastPoll70.promise);
+
+      const { unmount } = render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(
+        screen.getByText('任务状态：processing（45%）· 正在获取行业板块与概念题材榜...；实际市场：cn'),
+      ).toBeInTheDocument();
+
+      // Trigger poll #2 (58%, slow) then poll #3 (70%, fast) while poll #2 is still in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(3);
+
+      // Newer 70% response resolves first.
+      await act(async () => {
+        fastPoll70.resolve({
+          taskId: 'task-ooo-progress',
+          status: 'processing',
+          progress: 70,
+          message: '正在调用大模型生成复盘报告（等待模型响应）...',
+          region: 'cn',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(
+        screen.getByText('任务状态：processing（70%）· 正在调用大模型生成复盘报告（等待模型响应）...；实际市场：cn'),
+      ).toBeInTheDocument();
+
+      // Older 58% response resolves late -> must NOT regress progress or message.
+      await act(async () => {
+        slowPoll58.resolve({
+          taskId: 'task-ooo-progress',
+          status: 'processing',
+          progress: 58,
+          message: '正在检索市场资讯与热点新闻...',
+          region: 'cn',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(
+        screen.getByText('任务状态：processing（70%）· 正在调用大模型生成复盘报告（等待模型响应）...；实际市场：cn'),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/58%/)).not.toBeInTheDocument();
+
+      unmount();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps completed market review report intact when a late processing poll resolves afterward (OR-COR-7b0e3e60)', async () => {
+    const createDeferredStatus = () => {
+      let resolve!: (value: TaskStatus) => void;
+      const promise = new Promise<TaskStatus>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+      });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-late-after-complete',
+      });
+
+      const slowProcessingPoll = createDeferredStatus();
+      const fastCompletedPoll = createDeferredStatus();
+      vi.mocked(analysisApi.getStatus)
+        .mockResolvedValueOnce({
+          taskId: 'task-late-after-complete',
+          status: 'processing',
+          progress: 45,
+          message: '正在获取行业板块与概念题材榜...',
+          region: 'cn',
+        })
+        .mockReturnValueOnce(slowProcessingPoll.promise)
+        .mockReturnValueOnce(fastCompletedPoll.promise);
+
+      const { unmount } = render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+
+      await act(async () => {
+        fastCompletedPoll.resolve({
+          taskId: 'task-late-after-complete',
+          status: 'completed',
+          progress: 100,
+          marketReviewReport: '最终大盘复盘报告正文',
+          region: 'cn',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
+      expect(screen.getByText('最终大盘复盘报告正文')).toBeInTheDocument();
+
+      // Late processing poll resolves after completion -> must NEVER clear report or overwrite notice.
+      await act(async () => {
+        slowProcessingPoll.resolve({
+          taskId: 'task-late-after-complete',
+          status: 'processing',
+          progress: 58,
+          message: '正在检索市场资讯与热点新闻...',
+          region: 'cn',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
+      expect(screen.getByText('最终大盘复盘报告正文')).toBeInTheDocument();
+      expect(screen.queryByText(/58%/)).not.toBeInTheDocument();
+
+      unmount();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('localizes Chinese backend market review stage messages into English when UI language is en (OR-COM-6c19fb80)', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+      });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-i18n-single',
+      });
+      vi.mocked(analysisApi.getStatus).mockResolvedValue({
+        taskId: 'task-i18n-single',
+        status: 'processing',
+        progress: 70,
+        message: '正在生成复盘文字，请等待模型返回',
+        region: 'cn',
+      });
+
+      const { unmount } = render(
+        <UiLanguageProvider>
+          <MemoryRouter>
+            <HomePage />
+          </MemoryRouter>
+        </UiLanguageProvider>,
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Market review' }));
+
+      expect(await screen.findByText('Market review in progress')).toBeInTheDocument();
+      expect(
+        await screen.findByText(
+          'Task status: processing (70%) · Generating market review via LLM (waiting for model response)...; effective region: cn',
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/正在生成复盘文字/)).not.toBeInTheDocument();
+
+      unmount();
+
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn,us',
+        taskId: 'task-i18n-multi',
+      });
+      vi.mocked(analysisApi.getStatus).mockResolvedValue({
+        taskId: 'task-i18n-multi',
+        status: 'processing',
+        progress: 22,
+        message: '[A股] 正在获取主要指数行情',
+        region: 'cn,us',
+      });
+
+      render(
+        <UiLanguageProvider>
+          <MemoryRouter>
+            <HomePage />
+          </MemoryRouter>
+        </UiLanguageProvider>,
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Market review' }));
+
+      expect(
+        await screen.findByText(
+          'Task status: processing (22%) · [A-shares] Fetching major market indices...; effective region: cn,us',
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/正在获取主要指数行情/)).not.toBeInTheDocument();
+    } finally {
+      window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    }
+  });
+
+  it('uses the current UI language for later market review polls after switching languages', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-i18n-switch',
+      });
+      vi.mocked(analysisApi.getStatus)
+        .mockResolvedValueOnce({
+          taskId: 'task-i18n-switch',
+          status: 'processing',
+          progress: 70,
+          message: '正在生成复盘文字，请等待模型返回',
+          region: 'cn',
+        })
+        .mockResolvedValueOnce({
+          taskId: 'task-i18n-switch',
+          status: 'processing',
+          progress: 72,
+          message: '正在生成复盘文字，请等待模型返回',
+          region: 'cn',
+        });
+
+      render(
+        <UiLanguageProvider>
+          <MemoryRouter>
+            <UiLanguageToggle />
+            <HomePage />
+          </MemoryRouter>
+        </UiLanguageProvider>,
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+      expect(await screen.findByText(/任务状态：processing（70%）/)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /切换界面语言|Switch UI language/ }));
+      expect(await screen.findByText(/Task status: processing \(72%\)/, {}, { timeout: 4000 })).toBeInTheDocument();
+      expect(screen.queryByText(/任务状态：processing（72%）/)).not.toBeInTheDocument();
+    } finally {
+      window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    }
+  });
+
+  it('continues tracking the original market review when a duplicate submission is rejected', async () => {
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(analysisApi.triggerMarketReview)
+      .mockResolvedValueOnce({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-original',
+      })
+      .mockRejectedValueOnce(new Error('大盘复盘正在执行中，请稍后再试'));
+    vi.mocked(analysisApi.getStatus)
+      .mockResolvedValueOnce({
+        taskId: 'task-original',
+        status: 'processing',
+        progress: 70,
+        message: '正在生成复盘文字，请等待模型返回',
+        region: 'cn',
+      })
+      .mockResolvedValueOnce({
+        taskId: 'task-original',
+        status: 'completed',
+        progress: 100,
+        marketReviewReport: '原任务最终报告',
+        region: 'cn',
+      });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+    expect(await screen.findByText('大盘复盘进行中')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+    await waitFor(() => expect(analysisApi.triggerMarketReview).toHaveBeenCalledTimes(2));
+
+    expect(await screen.findByText('大盘复盘已完成')).toBeInTheDocument();
+    expect(await screen.findByText('原任务最终报告')).toBeInTheDocument();
   });
 
   it('submits a one-time multi-market override without saving system config', async () => {
@@ -3178,8 +3946,8 @@ describe('HomePage', () => {
     await waitFor(() => {
       expect(screen.queryByText('暂无更多同股历史分析')).not.toBeInTheDocument();
     });
-    expect(screen.getAllByRole('button', { name: /贵州茅台/ }).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/2次/)).toBeInTheDocument();
+    // issue #1661：历史区已由日期回看面板承载（StockBar 行内“2次”计数不再渲染）
+    expect(screen.getByTestId('daily-history-panel')).toBeInTheDocument();
 
     const historyCalls = vi.mocked(historyApi.getList).mock.calls.filter((call) => call[0]?.stockCode === '600519');
     expect(historyCalls).toHaveLength(3);
@@ -3520,20 +4288,26 @@ describe('HomePage', () => {
         items: [historyItem],
       });
     });
-    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getDaily).mockResolvedValue({
       total: 1,
-      items: [
-        {
-          id: 1,
-          stockCode: '600519',
-          stockName: '贵州茅台',
-          sentimentScore: 82,
-          operationAdvice: '买入',
-          analysisCount: 1,
-          lastAnalysisTime: '2026-03-18T08:00:00Z',
-          reportType: 'detailed',
-        },
-      ],
+      page: 1,
+      limit: 20,
+      items: [{
+        id: 1,
+        code: '600519',
+        name: '贵州茅台',
+        reportType: 'detailed',
+        sentimentScore: 82,
+        sentimentLabel: '极度乐观',
+        operationAdvice: '买入',
+        action: 'buy' as const,
+        actionLabel: '买入',
+        trendPrediction: null,
+        isLatest: true,
+        analysisCount: 1,
+        createdAt: '2026-03-18T08:00:00Z',
+      }],
     });
     vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
       if (recordId === 2) {
@@ -3582,16 +4356,16 @@ describe('HomePage', () => {
       expect(screen.getByText('市场复盘报告示例文本')).toBeInTheDocument();
     });
 
-    const marketHistoryButton = await screen.findByRole('button', { name: /MARKET/ });
-    fireEvent.click(marketHistoryButton);
+    // issue #1661：从日期回看行切换到个股历史报告，实时大盘复盘输出被清除
+    const dailyRow = await screen.findByTestId('daily-history-row-1');
+    fireEvent.click(dailyRow);
 
     await waitFor(() => {
       expect(screen.queryByText('市场复盘报告示例文本')).not.toBeInTheDocument();
       expect(screen.queryByText('大盘复盘已完成')).not.toBeInTheDocument();
     });
-    expect(await screen.findByText('大盘复盘摘要')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '市场情绪与赚钱效应' })).toBeInTheDocument();
-    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(2);
+    expect(await screen.findByText('趋势维持强势')).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(1);
   });
 
   it('shows sample preview when setup is incomplete and hides quick-try chips', async () => {
@@ -3699,5 +4473,885 @@ describe('HomePage', () => {
     await waitFor(() => expect((input as HTMLInputElement).value).toBe('600519'));
     expect(navigateMock).toHaveBeenCalledWith('/', { replace: true, state: null });
     expect(vi.mocked(analysisApi.analyzeAsync)).not.toHaveBeenCalled();
+  });
+
+  it('auto-selects matching saved report for ?stock= deep-link using canonical code matching', async () => {
+    const tencentReport = {
+      meta: {
+        id: 22,
+        queryId: 'q-22',
+        stockCode: 'HK00700',
+        stockName: '腾讯控股',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '腾讯游戏与广告稳健增长',
+        operationAdvice: '逢低布局',
+        trendPrediction: '震荡上行',
+        sentimentScore: 84,
+      },
+    };
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 2,
+      items: [
+        {
+          id: 10,
+          stockCode: '600519',
+          stockName: '贵州茅台',
+          reportType: 'detailed',
+          sentimentScore: 78,
+          operationAdvice: '持有',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-19T09:00:00+08:00',
+        },
+        {
+          id: 22,
+          stockCode: 'HK00700',
+          stockName: '腾讯控股',
+          reportType: 'detailed',
+          sentimentScore: 84,
+          operationAdvice: '买入',
+          analysisCount: 2,
+          lastAnalysisTime: '2026-03-19T08:00:00+08:00',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      return Promise.resolve({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [
+          { ...historyItem, id: 10 },
+          {
+            id: 22,
+            queryId: 'q-22',
+            stockCode: 'HK00700',
+            stockName: '腾讯控股',
+            sentimentScore: 84,
+            operationAdvice: '买入',
+            createdAt: '2026-03-19T08:00:00Z',
+          },
+        ],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 22
+        ? Promise.resolve(tencentReport)
+        : Promise.resolve({ ...historyReport, meta: { ...historyReport.meta, id: recordId } })
+    ));
+
+    // Bare 5-digit "00700" canonicalizes to "HK00700" and must select record 22 over first item 10.
+    render(
+      <MemoryRouter initialEntries={['/?stock=00700']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    const input = await screen.findByPlaceholderText(/输入股票代码/);
+    await waitFor(() => expect((input as HTMLInputElement).value).toBe('00700'));
+    expect(await screen.findByText('腾讯游戏与广告稳健增长')).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(22);
+    expect(vi.mocked(analysisApi.analyzeAsync)).not.toHaveBeenCalled();
+  });
+
+  it('does not cross-link an index deep-link (sh000016) to same-code stock (000016) when stock index load falls back', async () => {
+    stockIndexItems = [];
+    stockIndexFallback = true;
+    stockIndexLoaded = false;
+
+    const indexReport = {
+      meta: {
+        id: 32,
+        queryId: 'q-idx-32',
+        stockCode: 'sh000016',
+        stockName: '上证50',
+        assetType: 'index' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '上证50权重企稳反弹',
+        operationAdvice: '观望',
+        trendPrediction: '震荡',
+        sentimentScore: 68,
+      },
+    };
+    const sameCodeStockReport = {
+      meta: {
+        id: 31,
+        queryId: 'q-stk-31',
+        stockCode: '000016',
+        stockName: '*ST康佳A',
+        assetType: 'stock' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T09:00:00Z',
+      },
+      summary: {
+        analysisSummary: '康佳个股风险提示',
+        operationAdvice: '卖出',
+        trendPrediction: '看空',
+        sentimentScore: 30,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 2,
+      items: [
+        {
+          id: 31,
+          stockCode: '000016',
+          stockName: '*ST康佳A',
+          assetType: 'stock',
+          reportType: 'detailed',
+          sentimentScore: 30,
+          operationAdvice: '卖出',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-19T09:00:00+08:00',
+        },
+        {
+          id: 32,
+          stockCode: 'sh000016',
+          stockName: '上证50',
+          assetType: 'index',
+          reportType: 'detailed',
+          sentimentScore: 68,
+          operationAdvice: '观望',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-19T08:00:00+08:00',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      return Promise.resolve({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [
+          {
+            id: 31,
+            queryId: 'q-stk-31',
+            stockCode: '000016',
+            stockName: '*ST康佳A',
+            assetType: 'stock',
+            sentimentScore: 30,
+            operationAdvice: '卖出',
+            createdAt: '2026-03-19T09:00:00Z',
+          },
+          {
+            id: 32,
+            queryId: 'q-idx-32',
+            stockCode: 'sh000016',
+            stockName: '上证50',
+            assetType: 'index',
+            sentimentScore: 68,
+            operationAdvice: '观望',
+            createdAt: '2026-03-19T08:00:00Z',
+          },
+        ],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 32 ? Promise.resolve(indexReport) : Promise.resolve(sameCodeStockReport)
+    ));
+
+    render(
+      <MemoryRouter initialEntries={['/?stock=sh000016']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('上证50权重企稳反弹')).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(32);
+  });
+
+  it('refuses to open same-code stock (000016) for /?stock=sh000016 when index fallback has no index report', async () => {
+    stockIndexItems = [];
+    stockIndexFallback = true;
+    stockIndexLoaded = false;
+
+    const otherReport = {
+      meta: {
+        id: 40,
+        queryId: 'q-40',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T10:00:00Z',
+      },
+      summary: {
+        analysisSummary: '茅台默认首页报告',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 80,
+      },
+    };
+    const stock000016Report = {
+      meta: {
+        id: 41,
+        queryId: 'q-41',
+        stockCode: '000016',
+        stockName: '*ST康佳A',
+        assetType: 'stock' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T09:00:00Z',
+      },
+      summary: {
+        analysisSummary: '绝不应被上证50深链打开的股票报告',
+        operationAdvice: '卖出',
+        trendPrediction: '看空',
+        sentimentScore: 25,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 2,
+      items: [
+        {
+          id: 40,
+          stockCode: '600519',
+          stockName: '贵州茅台',
+          assetType: 'stock',
+          reportType: 'detailed',
+          sentimentScore: 80,
+          operationAdvice: '买入',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-19T10:00:00+08:00',
+        },
+        {
+          id: 41,
+          stockCode: '000016',
+          stockName: '*ST康佳A',
+          assetType: 'stock',
+          reportType: 'detailed',
+          sentimentScore: 25,
+          operationAdvice: '卖出',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-19T09:00:00+08:00',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review' || params.stockCode === 'sh000016') {
+        return Promise.resolve({ total: 0, page: 1, limit: 1, items: [] });
+      }
+      return Promise.resolve({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [
+          { ...historyItem, id: 40, stockCode: '600519', stockName: '贵州茅台', assetType: 'stock' },
+          { ...historyItem, id: 41, stockCode: '000016', stockName: '*ST康佳A', assetType: 'stock' },
+        ],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 41 ? Promise.resolve(stock000016Report) : Promise.resolve(otherReport)
+    ));
+
+    render(
+      <MemoryRouter initialEntries={['/?stock=sh000016']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('茅台默认首页报告')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(vi.mocked(historyApi.getList)).toHaveBeenCalledWith(
+        { stockCode: 'sh000016', limit: 1 },
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+    });
+    expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(41);
+    expect(screen.queryByText('绝不应被上证50深链打开的股票报告')).not.toBeInTheDocument();
+  });
+
+  it('invalidates in-flight TSLA detail request when deep-link switches quickly AAPL -> TSLA -> AAPL', async () => {
+    const aaplReport = {
+      meta: {
+        id: 101,
+        queryId: 'q-aapl',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T09:00:00Z',
+      },
+      summary: {
+        analysisSummary: '苹果主报告内容',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 86,
+      },
+    };
+    const tslaReport = {
+      meta: {
+        id: 102,
+        queryId: 'q-tsla',
+        stockCode: 'TSLA',
+        stockName: 'Tesla',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '迟到的特斯拉报告不应覆盖苹果',
+        operationAdvice: '持有',
+        trendPrediction: '震荡',
+        sentimentScore: 65,
+      },
+    };
+
+    let resolveTslaDetail!: (report: typeof tslaReport) => void;
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 2,
+      items: [
+        {
+          id: 101,
+          stockCode: 'AAPL',
+          stockName: 'Apple',
+          reportType: 'detailed',
+          sentimentScore: 86,
+          operationAdvice: '买入',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-19T09:00:00+08:00',
+        },
+        {
+          id: 102,
+          stockCode: 'TSLA',
+          stockName: 'Tesla',
+          reportType: 'detailed',
+          sentimentScore: 65,
+          operationAdvice: '持有',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-19T08:00:00+08:00',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      return Promise.resolve({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [
+          { ...historyItem, id: 101, stockCode: 'AAPL', stockName: 'Apple' },
+          { ...historyItem, id: 102, stockCode: 'TSLA', stockName: 'Tesla' },
+        ],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 102) {
+        return new Promise((resolve) => {
+          resolveTslaDetail = resolve;
+        });
+      }
+      return Promise.resolve(aaplReport);
+    });
+
+    const dummyNavigator = {
+      createHref: () => '/',
+      go: vi.fn(),
+      push: vi.fn(),
+      replace: vi.fn(),
+    };
+    const { rerender } = render(
+      <Router location={{ pathname: '/', search: '', hash: '', state: null, key: 'k-0' }} navigator={dummyNavigator}>
+        <HomePage />
+      </Router>,
+    );
+
+    expect(await screen.findByText('苹果主报告内容')).toBeInTheDocument();
+
+    // Jump to TSLA (starts slow detail request 102)
+    rerender(
+      <Router location={{ pathname: '/', search: '?stock=TSLA', hash: '', state: null, key: 'k-1' }} navigator={dummyNavigator}>
+        <HomePage />
+      </Router>,
+    );
+    await waitFor(() => expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(102));
+
+    // Jump back to AAPL before TSLA resolves
+    rerender(
+      <Router location={{ pathname: '/', search: '?stock=AAPL', hash: '', state: null, key: 'k-2' }} navigator={dummyNavigator}>
+        <HomePage />
+      </Router>,
+    );
+    const input = await screen.findByPlaceholderText(/输入股票代码/);
+    await waitFor(() => expect((input as HTMLInputElement).value).toBe('AAPL'));
+
+    // Late TSLA detail response must be discarded and NOT overwrite AAPL
+    await act(async () => {
+      resolveTslaDetail(tslaReport);
+    });
+    expect(screen.getByText('苹果主报告内容')).toBeInTheDocument();
+    expect(screen.queryByText('迟到的特斯拉报告不应覆盖苹果')).not.toBeInTheDocument();
+  });
+
+  it('cancels pending deep-link when user selects a report from StockHistoryTrendDrawer or starts Market Review', async () => {
+    const initialReport = {
+      meta: {
+        id: 201,
+        queryId: 'q-201',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T09:00:00Z',
+      },
+      summary: {
+        analysisSummary: '茅台当前报告',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 80,
+      },
+    };
+    const trendReport = {
+      meta: {
+        id: 202,
+        queryId: 'q-202',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-15T09:00:00Z',
+      },
+      summary: {
+        analysisSummary: '趋势抽屉手选的历史报告',
+        operationAdvice: '持有',
+        trendPrediction: '震荡',
+        sentimentScore: 72,
+      },
+    };
+    const deepLinkReport = {
+      meta: {
+        id: 203,
+        queryId: 'q-203',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '不应劫持的苹果深链报告',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 88,
+      },
+    };
+
+    // Part A: Trend drawer selection cancels pending deep-link while stock bar is still loading
+    useStockPoolStore.setState({ selectedReport: initialReport });
+    type StockBarListResult = Awaited<ReturnType<typeof historyApi.getStockBarList>>;
+    let resolveStockBar!: (res: StockBarListResult) => void;
+    vi.mocked(historyApi.getStockBarList).mockImplementation(
+      () => new Promise<StockBarListResult>((resolve) => {
+        resolveStockBar = resolve;
+      }),
+    );
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      if (params.stockCode === '600519') {
+        return Promise.resolve({
+          total: 2,
+          page: 1,
+          limit: 20,
+          items: [
+            { ...historyItem, id: 201, stockCode: '600519', stockName: '贵州茅台' },
+            { ...historyItem, id: 202, stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-15T09:00:00Z' },
+          ],
+        });
+      }
+      return Promise.resolve({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [{ ...historyItem, id: 201, stockCode: '600519', stockName: '贵州茅台' }],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 202) return Promise.resolve(trendReport);
+      if (recordId === 203) return Promise.resolve(deepLinkReport);
+      return Promise.resolve(initialReport);
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/?stock=AAPL']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    // Open StockHistoryTrendDrawer and click report 202 while stock bar is still loading
+    fireEvent.click(await screen.findByRole('button', { name: /历史趋势/ }));
+    const reportButtons = await screen.findAllByRole('button', { name: '查看报告' });
+    fireEvent.click(reportButtons[1]);
+    expect(await screen.findByText('趋势抽屉手选的历史报告')).toBeInTheDocument();
+
+    // Now stock bar resolves with AAPL (203); deep-link must stay cancelled
+    await act(async () => {
+      resolveStockBar({
+        total: 2,
+        items: [
+          {
+            id: 201,
+            stockCode: '600519',
+            stockName: '贵州茅台',
+            reportType: 'detailed',
+            sentimentScore: 80,
+            operationAdvice: '买入',
+            analysisCount: 2,
+            lastAnalysisTime: '2026-03-19T09:00:00+08:00',
+          },
+          {
+            id: 203,
+            stockCode: 'AAPL',
+            stockName: 'Apple',
+            reportType: 'detailed',
+            sentimentScore: 88,
+            operationAdvice: '买入',
+            analysisCount: 1,
+            lastAnalysisTime: '2026-03-19T08:00:00+08:00',
+          },
+        ],
+      });
+    });
+    expect(screen.getByText('趋势抽屉手选的历史报告')).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(203);
+    unmount();
+
+    // Part B: Starting Market Review cancels pending deep-link so feedback/polling is preserved
+    useStockPoolStore.getState().resetDashboardState();
+    vi.mocked(historyApi.getDetail).mockClear();
+    let resolveStockBarB!: (res: StockBarListResult) => void;
+    vi.mocked(historyApi.getStockBarList).mockImplementation(
+      () => new Promise<StockBarListResult>((resolve) => {
+        resolveStockBarB = resolve;
+      }),
+    );
+    vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+      taskId: 'mr-task-1',
+      status: 'accepted',
+      message: 'Market review queued',
+      region: 'cn',
+      sendNotification: true,
+    });
+    vi.mocked(analysisApi.getStatus).mockResolvedValue({
+      taskId: 'mr-task-1',
+      status: 'processing',
+      progress: 35,
+      message: 'Collecting market stats',
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/?stock=AAPL']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    const marketReviewBtn = await screen.findByRole('button', { name: '大盘复盘' });
+    fireEvent.click(marketReviewBtn);
+    await waitFor(() => expect(vi.mocked(analysisApi.triggerMarketReview)).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/35%/)).toBeInTheDocument();
+
+    await act(async () => {
+      resolveStockBarB({
+        total: 1,
+        items: [
+          {
+            id: 203,
+            stockCode: 'AAPL',
+            stockName: 'Apple',
+            reportType: 'detailed',
+            sentimentScore: 88,
+            operationAdvice: '买入',
+            analysisCount: 1,
+            lastAnalysisTime: '2026-03-19T08:00:00+08:00',
+          },
+        ],
+      });
+    });
+    expect(screen.getByText(/35%/)).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(203);
+  });
+
+  it('waits for stock-bar refresh instead of selecting stale cached report and falls back to per-code lookup for reports outside 90d window', async () => {
+    const staleAaplReport = {
+      meta: {
+        id: 301,
+        queryId: 'q-aapl-old',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-02-01T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '旧缓存中的苹果报告',
+        operationAdvice: '观望',
+        trendPrediction: '震荡',
+        sentimentScore: 60,
+      },
+    };
+    const freshAaplReport = {
+      meta: {
+        id: 302,
+        queryId: 'q-aapl-new',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '刷新后的最新苹果报告',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 90,
+      },
+    };
+
+    // Seed stale cached stockBarItems before HomePage remounts with ?stock=AAPL
+    useStockPoolStore.setState({
+      stockBarItems: [
+        {
+          id: 301,
+          stockCode: 'AAPL',
+          stockName: 'Apple',
+          reportType: 'detailed',
+          sentimentScore: 60,
+          operationAdvice: '观望',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-02-01T08:00:00+08:00',
+        },
+      ],
+    });
+    type StockBarListResult = Awaited<ReturnType<typeof historyApi.getStockBarList>>;
+    let resolveFreshStockBar!: (res: StockBarListResult) => void;
+    vi.mocked(historyApi.getStockBarList).mockImplementation(
+      () => new Promise<StockBarListResult>((resolve) => {
+        resolveFreshStockBar = resolve;
+      }),
+    );
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      // Page 1 of history does not contain AAPL (beyond top 20)
+      return Promise.resolve({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [{ ...historyItem, id: 300, stockCode: '600519', stockName: '贵州茅台' }],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 301) return Promise.resolve(staleAaplReport);
+      if (recordId === 302) return Promise.resolve(freshAaplReport);
+      return Promise.resolve({ ...historyReport, meta: { ...historyReport.meta, id: recordId } });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/?stock=AAPL']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    // Wait for initial history load to finish while stock bar is still loading
+    await waitFor(() => expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(300));
+    expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(301);
+
+    // Resolve fresh stock bar with newer AAPL report 302
+    await act(async () => {
+      resolveFreshStockBar({
+        total: 1,
+        items: [
+          {
+            id: 302,
+            stockCode: 'AAPL',
+            stockName: 'Apple',
+            reportType: 'detailed',
+            sentimentScore: 90,
+            operationAdvice: '买入',
+            analysisCount: 2,
+            lastAnalysisTime: '2026-03-19T08:00:00+08:00',
+          },
+        ],
+      });
+    });
+    expect(await screen.findByText('刷新后的最新苹果报告')).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(302);
+    expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(301);
+    unmount();
+
+    // Part B: Report saved > 90 days ago (absent from both historyItems and stockBarItems)
+    useStockPoolStore.getState().resetDashboardState();
+    vi.mocked(historyApi.getDetail).mockClear();
+    const oldSavedReport = {
+      meta: {
+        id: 405,
+        queryId: 'q-old-405',
+        stockCode: 'MSFT',
+        stockName: 'Microsoft',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2025-10-01T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '90天前保存的微软历史报告',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 83,
+      },
+    };
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      if (params.stockCode === 'MSFT') {
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 1,
+          items: [
+            {
+              id: 405,
+              queryId: 'q-old-405',
+              stockCode: 'MSFT',
+              stockName: 'Microsoft',
+              sentimentScore: 83,
+              operationAdvice: '买入',
+              createdAt: '2025-10-01T08:00:00Z',
+            },
+          ],
+        });
+      }
+      return Promise.resolve({ total: 0, page: 1, limit: 20, items: [] });
+    });
+    vi.mocked(historyApi.getDetail).mockResolvedValue(oldSavedReport);
+
+    render(
+      <MemoryRouter initialEntries={['/?stock=MSFT']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('90天前保存的微软历史报告')).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getList)).toHaveBeenCalledWith(
+      { stockCode: 'MSFT', limit: 1 },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(405);
+  });
+
+  it('filters strategies by quant category and keyword before submitting stock analysis', async () => {
+    vi.mocked(agentApi.getSkills).mockResolvedValue({
+      default_skill_id: 'bull_trend',
+      skills: [
+        { id: 'bull_trend', name: '默认多头趋势', description: '趋势分析', category: 'trend' },
+        { id: 'bollinger_squeeze', name: '布林带收口突破', description: '布林缩口策略', category: 'quant' },
+        { id: 'vcp_breakout', name: 'VCP 波动收敛突破', description: 'VCP 收敛策略', category: 'quant' },
+        { id: 'growth_quality', name: '成长质量', description: '成长股分析', category: 'framework' },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 0,
+      page: 1,
+      limit: 20,
+      items: [],
+    });
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({
+      taskId: 'task-quant-1',
+      status: 'pending',
+    });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '策略' }));
+
+    const quantTab = screen.getByRole('button', { name: '量化因子 (2)' });
+    fireEvent.click(quantTab);
+    expect(screen.queryByRole('menuitemradio', { name: /成长质量/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('menuitemradio', { name: /布林带收口突破/ })).toBeInTheDocument();
+
+    const searchInput = screen.getByRole('textbox', { name: '搜索分析策略' });
+    fireEvent.change(searchInput, { target: { value: 'VCP' } });
+    expect(screen.queryByRole('menuitemradio', { name: /布林带收口突破/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /VCP 波动收敛突破/ }));
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+
+    const input = screen.getByPlaceholderText(/输入股票代码/);
+    fireEvent.change(input, { target: { value: '600519' } });
+    fireEvent.click(screen.getByRole('button', { name: '分析' }));
+
+    await waitFor(() => {
+      expect(analysisApi.analyzeAsync).toHaveBeenCalledWith(expect.objectContaining({
+        stockCode: '600519',
+        skills: ['vcp_breakout'],
+      }));
+    });
+  });
+
+  it('re-localizes rendered inputError and duplicateError banners immediately when switching UI language (OR-COR-2f91c84a)', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(analysisApi.analyzeAsync).mockRejectedValueOnce(new DuplicateTaskError('600519', 'task-dup-ui'));
+
+    try {
+      render(
+        <MemoryRouter>
+          <UiLanguageProvider>
+            <UiLanguageToggle />
+            <HomePage />
+          </UiLanguageProvider>
+        </MemoryRouter>,
+      );
+
+      const input = await screen.findByPlaceholderText(/输入股票代码/);
+      fireEvent.change(input, { target: { value: '   ' } });
+      fireEvent.click(screen.getByRole('button', { name: '分析' }));
+      expect(await screen.findByText('请输入股票代码')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /切换界面语言|Switch UI language/ }));
+      expect(await screen.findByText('Please enter a stock code')).toBeInTheDocument();
+      expect(screen.queryByText('请输入股票代码')).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /切换界面语言|Switch UI language/ }));
+      expect(await screen.findByText('请输入股票代码')).toBeInTheDocument();
+
+      fireEvent.change(input, { target: { value: '600519' } });
+      fireEvent.click(screen.getByRole('button', { name: '分析' }));
+      expect(await screen.findByText('股票 600519 正在分析中，请等待完成')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /切换界面语言|Switch UI language/ }));
+      expect(await screen.findByText('Stock 600519 is already being analyzed; please wait for it to finish')).toBeInTheDocument();
+      expect(screen.queryByText('股票 600519 正在分析中，请等待完成')).not.toBeInTheDocument();
+    } finally {
+      window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    }
   });
 });
