@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 REPO = "Carlnait/daily_stock_analysis"
 WORKFLOW_FILE = "00-daily-analysis.yml"
@@ -21,11 +21,25 @@ SINA_HQ_NODE_URL = (
     "https://vip.stock.finance.sina.com.cn/quotes_service/api/"
     "json_v2.php/Market_Center.getHQNodeData"
 )
-SH_SZ_PREFIXES = ("60", "68", "00", "30")
+TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q"
+SH_PREFIXES = ("60", "68")
+SZ_PREFIXES = ("00", "30")
+SH_SZ_PREFIXES = SH_PREFIXES + SZ_PREFIXES
+PYTDX_DEFAULT_HOSTS: List[Tuple[str, int]] = [
+    ("119.147.212.81", 7709),
+    ("112.74.214.43", 7727),
+    ("221.231.141.60", 7709),
+    ("101.227.73.20", 7709),
+    ("101.227.77.254", 7709),
+    ("14.215.128.18", 7709),
+    ("59.173.18.140", 7709),
+    ("180.153.39.51", 7709),
+]
 
 DEFAULT_MAX_PRICE = 30.0
 DEFAULT_TOP_N = 10
 SINA_MAX_PAGES = 6
+BATCH_QUOTE_SIZE = 80
 
 logging.basicConfig(
     level=logging.INFO,
@@ -132,6 +146,61 @@ def _curl_get_text(url: str, referer: str, timeout: int = 20) -> str:
     return proc.stdout.decode("utf-8", errors="replace")
 
 
+def _fetch_baostock_industry_map() -> Dict[str, str]:
+    """Fetch {6-digit code: industry} mapping via free Baostock API."""
+    import baostock as bs
+
+    logged_in = False
+    try:
+        login_res = bs.login()
+        if getattr(login_res, "error_code", "") != "0":
+            raise RuntimeError(f"Baostock login failed: {getattr(login_res, 'error_msg', '')}")
+        logged_in = True
+
+        rs = bs.query_stock_industry()
+        if getattr(rs, "error_code", "") != "0":
+            raise RuntimeError(f"Baostock industry query failed: {getattr(rs, 'error_msg', '')}")
+
+        industry_map: Dict[str, str] = {}
+        while rs.next():
+            row = rs.get_row_data()
+            if len(row) >= 4:
+                code = _normalize_code(row[1])
+                industry = str(row[3] or "").strip()
+                if code.startswith(SH_SZ_PREFIXES) and len(code) == 6:
+                    industry_map[code] = industry or "未知"
+        return industry_map
+    finally:
+        if logged_in:
+            try:
+                bs.logout()
+            except Exception:
+                pass
+
+
+def enrich_industries_via_baostock(candidates: List[Dict[str, Any]]) -> None:
+    """Populate missing industry labels in-place using free Baostock industry data."""
+    if not any(item["industry"] == "未知" for item in candidates):
+        return
+
+    try:
+        industry_map = _fetch_baostock_industry_map()
+    except ImportError:
+        logger.debug("baostock not installed; skipping industry enrichment")
+        return
+    except Exception as exc:
+        logger.warning("Baostock industry enrichment failed: %s", exc)
+        return
+
+    filled = 0
+    for item in candidates:
+        ind = industry_map.get(item["code"], "")
+        if item["industry"] == "未知" and ind and ind != "未知":
+            item["industry"] = ind
+            filled += 1
+    logger.info("Enriched %d/%d candidate industries via Baostock", filled, len(candidates))
+
+
 def fetch_candidates_via_sina_api(
     max_price: float,
     max_pages: int = SINA_MAX_PAGES,
@@ -209,69 +278,152 @@ def fetch_candidates_via_akshare_sina(max_price: float) -> List[Dict[str, Any]]:
     return candidates
 
 
-def enrich_industries_via_baostock(candidates: List[Dict[str, Any]]) -> None:
-    """Populate missing industry labels in-place using free Baostock industry data."""
-    if not any(item["industry"] == "未知" for item in candidates):
-        return
+def fetch_candidates_via_tencent(max_price: float) -> List[Dict[str, Any]]:
+    """Fetch SH/SZ candidates via Tencent batch quotes (qt.gtimg.cn) + Baostock list."""
+    import requests
 
-    try:
-        import baostock as bs
-    except ImportError:
-        logger.debug("baostock not installed; skipping industry enrichment")
-        return
+    industry_map = _fetch_baostock_industry_map()
+    if not industry_map:
+        raise RuntimeError("Baostock returned empty SH/SZ stock list")
 
-    logged_in = False
-    try:
-        login_res = bs.login()
-        if getattr(login_res, "error_code", "") != "0":
-            logger.warning("Baostock login failed: %s", getattr(login_res, "error_msg", ""))
-            return
-        logged_in = True
-
-        rs = bs.query_stock_industry()
-        if getattr(rs, "error_code", "") != "0":
-            logger.warning("Baostock industry query failed: %s", getattr(rs, "error_msg", ""))
-            return
-
-        industry_map: Dict[str, str] = {}
-        while rs.next():
-            row = rs.get_row_data()
-            if len(row) >= 4:
-                code = _normalize_code(row[1])
-                industry = str(row[3] or "").strip()
-                if code and industry:
-                    industry_map[code] = industry
-
-        filled = 0
-        for item in candidates:
-            if item["industry"] == "未知" and item["code"] in industry_map:
-                item["industry"] = industry_map[item["code"]]
-                filled += 1
-        logger.info("Enriched %d/%d candidate industries via Baostock", filled, len(candidates))
-    except Exception as exc:
-        logger.warning("Baostock industry enrichment failed: %s", exc)
-    finally:
-        if logged_in:
-            try:
-                bs.logout()
-            except Exception:
-                pass
-
-
-def fetch_candidates(max_price: float) -> List[Dict[str, Any]]:
-    """Fetch candidates using free Sina Finance sources with Baostock industry enrichment."""
-    sources: List[tuple[str, Callable[[float], List[Dict[str, Any]]]]] = [
-        ("Sina JSON API", fetch_candidates_via_sina_api),
-        ("AkShare Sina", fetch_candidates_via_akshare_sina),
+    symbols = [
+        f"{'sh' if code.startswith(SH_PREFIXES) else 'sz'}{code}"
+        for code in sorted(industry_map)
     ]
+    candidates: List[Dict[str, Any]] = []
+    headers = {"Referer": "https://finance.qq.com", "User-Agent": "Mozilla/5.0"}
 
+    with requests.Session() as session:
+        for idx in range(0, len(symbols), BATCH_QUOTE_SIZE):
+            batch = symbols[idx : idx + BATCH_QUOTE_SIZE]
+            resp = session.get(
+                f"{TENCENT_QUOTE_URL}={','.join(batch)}",
+                headers=headers,
+                timeout=10,
+            )
+            resp.raise_for_status()
+            resp.encoding = "gbk"
+
+            for line in resp.text.splitlines():
+                start = line.find('"')
+                end = line.rfind('"')
+                if start == -1 or end <= start:
+                    continue
+                fields = line[start + 1 : end].split("~")
+                if len(fields) < 38:
+                    continue
+                code = _normalize_code(fields[2])
+                item = _build_candidate(
+                    raw_code=code,
+                    name=fields[1],
+                    raw_price=fields[3],
+                    raw_change=fields[32],
+                    max_price=max_price,
+                    industry=industry_map.get(code, "未知"),
+                    raw_amount=fields[37],
+                )
+                if item is not None:
+                    candidates.append(item)
+
+    if not candidates:
+        raise RuntimeError("Tencent qt.gtimg.cn returned no matching candidates")
+
+    candidates.sort(key=lambda item: item["change"], reverse=True)
+    return candidates
+
+
+def fetch_candidates_via_pytdx(max_price: float) -> List[Dict[str, Any]]:
+    """Fetch SH/SZ candidates directly via free Tongdaxin (pytdx) TCP quote servers."""
+    from pytdx.hq import TdxHq_API
+
+    api = TdxHq_API()
+    connected = False
+    for host, port in PYTDX_DEFAULT_HOSTS:
+        try:
+            if api.connect(host, port, time_out=5):
+                connected = True
+                logger.info("Connected to PyTDX server %s:%d", host, port)
+                break
+        except Exception:
+            continue
+
+    if not connected:
+        raise RuntimeError("Failed to connect to any PyTDX server")
+
+    try:
+        stock_targets: List[Tuple[int, str]] = []
+        name_map: Dict[Tuple[int, str], str] = {}
+        for market, prefixes in ((0, SZ_PREFIXES), (1, SH_PREFIXES)):
+            start = 0
+            while True:
+                rows = api.get_security_list(market, start) or []
+                for row in rows:
+                    code = str(row.get("code") or "").strip()
+                    name = str(row.get("name") or "").strip()
+                    if len(code) == 6 and code.startswith(prefixes):
+                        key = (market, code)
+                        if key not in name_map:
+                            name_map[key] = name
+                            stock_targets.append(key)
+                if len(rows) < 1000:
+                    break
+                start += 1000
+
+        candidates: List[Dict[str, Any]] = []
+        for idx in range(0, len(stock_targets), BATCH_QUOTE_SIZE):
+            batch = stock_targets[idx : idx + BATCH_QUOTE_SIZE]
+            quotes = api.get_security_quotes(batch) or []
+            for quote in quotes:
+                market = quote.get("market")
+                code = str(quote.get("code") or "").strip()
+                price = _to_float(quote.get("price"))
+                last_close = _to_float(quote.get("last_close"))
+                change = None
+                if price is not None and last_close is not None and last_close > 0:
+                    change = (price - last_close) / last_close * 100.0
+
+                item = _build_candidate(
+                    raw_code=code,
+                    name=name_map.get((market, code), code),
+                    raw_price=price,
+                    raw_change=change,
+                    max_price=max_price,
+                    raw_amount=quote.get("amount"),
+                )
+                if item is not None:
+                    candidates.append(item)
+
+        if not candidates:
+            raise RuntimeError("PyTDX returned no matching candidates")
+
+        candidates.sort(key=lambda item: item["change"], reverse=True)
+        return candidates
+    finally:
+        try:
+            api.disconnect()
+        except Exception:
+            pass
+
+
+def fetch_candidates(max_price: float, source: str = "auto") -> List[Dict[str, Any]]:
+    """Fetch candidates across free non-Eastmoney sources with industry enrichment."""
+    all_sources: Dict[str, tuple[str, Callable[[float], List[Dict[str, Any]]], bool]] = {
+        "sina": ("Sina JSON API", fetch_candidates_via_sina_api, True),
+        "akshare": ("AkShare Sina", fetch_candidates_via_akshare_sina, True),
+        "tencent": ("Tencent qt.gtimg.cn", fetch_candidates_via_tencent, False),
+        "pytdx": ("PyTDX", fetch_candidates_via_pytdx, True),
+    }
+
+    order = ["sina", "akshare", "tencent", "pytdx"] if source == "auto" else [source]
     errors: List[str] = []
-    for source_name, fetcher in sources:
+    for key in order:
+        source_name, fetcher, needs_industry = all_sources[key]
         try:
             candidates = fetcher(max_price)
             if not candidates:
                 raise RuntimeError("no matching candidates")
-            enrich_industries_via_baostock(candidates[:100])
+            if needs_industry:
+                enrich_industries_via_baostock(candidates[:100])
             logger.info("Fetched %d candidates via %s", len(candidates), source_name)
             return candidates
         except Exception as exc:
@@ -360,6 +512,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--codes-file",
         help="Optional path to write selected comma-separated stock codes.",
     )
+    parser.add_argument(
+        "--source",
+        choices=("auto", "sina", "akshare", "tencent", "pytdx"),
+        default="auto",
+        help="Data source to use (default: auto fallback chain).",
+    )
     return parser.parse_args(argv)
 
 
@@ -371,7 +529,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger.info("Weekend detected; skipping stock list update")
         return 0
 
-    candidates = fetch_candidates(max_price=args.max_price)
+    candidates = fetch_candidates(max_price=args.max_price, source=args.source)
     selected = select_top_by_industry(candidates, top_n=args.top_n)
     if len(selected) < min(3, args.top_n):
         logger.error("Too few stocks selected (%d); aborting update", len(selected))
