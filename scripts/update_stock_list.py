@@ -215,6 +215,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--force", action="store_true", help="Run even on weekends.")
     parser.add_argument("--dry-run", action="store_true", help="Print selection without updating GitHub.")
     parser.add_argument("--no-trigger", action="store_true", help="Update secret without triggering workflow.")
+    parser.add_argument(
+        "--codes-file",
+        help="Optional path to write selected comma-separated stock codes.",
+    )
     return parser.parse_args(argv)
 
 
@@ -239,11 +243,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"[{stock['industry']}] price={stock['price']:.2f} change={stock['change']:+.2f}%"
         )
 
+    codes = [stock["code"] for stock in selected]
+    if args.codes_file:
+        with open(args.codes_file, "w", encoding="utf-8") as fp:
+            fp.write(",".join(codes))
+        logger.info("Wrote selected codes to %s: %s", args.codes_file, ",".join(codes))
+
     if args.dry_run:
         logger.info("Dry-run mode; skipping GitHub secret update and workflow dispatch")
         return 0
-
-    codes = [stock["code"] for stock in selected]
     update_gh_secret(codes, repo=args.repo)
     if not args.no_trigger:
         trigger_workflow(repo=args.repo)
