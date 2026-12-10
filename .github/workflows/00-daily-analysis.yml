@@ -48,12 +48,16 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-          cache: 'pip'
-      
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: requirements.txt
+
       - name: 安装依赖
         run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt
+          uv pip install --system -r requirements.txt
           python -c "import futu; print('✅ futu SDK import OK')"
       
       - name: 创建必要目录
@@ -492,10 +496,15 @@ jobs:
           PER_STOCK_TIMEOUT_SECONDS: ${{ vars.PER_STOCK_TIMEOUT_SECONDS || secrets.PER_STOCK_TIMEOUT_SECONDS }}
           # 筹码分布：默认 false（云端接口不稳定）；需启用时在 Settings → Variables 添加 ENABLE_CHIP_DISTRIBUTION=true
           ENABLE_CHIP_DISTRIBUTION: ${{ vars.ENABLE_CHIP_DISTRIBUTION || secrets.ENABLE_CHIP_DISTRIBUTION || 'false' }}
-          # 实时行情数据源优先级（未设置时由运行时按已配置的 Key 自动选择）
+          # 历史 K 线数据源优先级（云端默认将腾讯/通达信/Baostock 置前，东财降级为兜底以减少断连重试）
+          TENCENT_PRIORITY: ${{ vars.TENCENT_PRIORITY || '0' }}
+          PYTDX_PRIORITY: ${{ vars.PYTDX_PRIORITY || '1' }}
+          BAOSTOCK_PRIORITY: ${{ vars.BAOSTOCK_PRIORITY || '2' }}
+          AKSHARE_PRIORITY: ${{ vars.AKSHARE_PRIORITY || '3' }}
+          EFINANCE_PRIORITY: ${{ vars.EFINANCE_PRIORITY || '9' }}
+          # 实时行情数据源优先级（云端默认跳过东财实时接口）
           # 可选值: tickplus, tencent, akshare_sina, efinance, akshare_em, tickflow, tushare
-          # 推荐 TickPlus；未显式配置顺序时，TICKPLUS_API_KEY 自动启用 tickplus 优先。
-          REALTIME_SOURCE_PRIORITY: ${{ vars.REALTIME_SOURCE_PRIORITY }}
+          REALTIME_SOURCE_PRIORITY: ${{ vars.REALTIME_SOURCE_PRIORITY || 'tencent,akshare_sina' }}
           
         run: |
           # 解析自选股配置：
