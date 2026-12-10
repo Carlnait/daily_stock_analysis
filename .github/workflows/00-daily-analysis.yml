@@ -504,7 +504,7 @@ jobs:
           EFINANCE_PRIORITY: ${{ vars.EFINANCE_PRIORITY || '9' }}
           # 实时行情数据源优先级（云端默认跳过东财实时接口）
           # 可选值: tickplus, tencent, akshare_sina, efinance, akshare_em, tickflow, tushare
-          REALTIME_SOURCE_PRIORITY: ${{ vars.REALTIME_SOURCE_PRIORITY || 'tencent,akshare_sina' }}
+          REALTIME_SOURCE_PRIORITY: ${{ vars.REALTIME_SOURCE_PRIORITY }}
           
         run: |
           # 解析自选股配置：
