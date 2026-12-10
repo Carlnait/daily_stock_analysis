@@ -37,6 +37,7 @@ PYTDX_DEFAULT_HOSTS: List[Tuple[str, int]] = [
 ]
 
 DEFAULT_MAX_PRICE = 30.0
+DEFAULT_MIN_AMOUNT = 30_000_000.0  # 3000 万元（人民币元）
 DEFAULT_TOP_N = 10
 SINA_MAX_PAGES = 6
 BATCH_QUOTE_SIZE = 80
@@ -78,18 +79,31 @@ def _normalize_code(raw_code: Any) -> str:
     return text
 
 
+def _is_excluded_name(name: str) -> bool:
+    """Exclude ST/*ST, delisting ('退'), and newly listed ('N'/'C' prefix) stocks."""
+    if not name:
+        return True
+    upper = name.upper()
+    return "ST" in upper or "退" in name or upper.startswith(("N", "C"))
+
+
 def _build_candidate(
     raw_code: Any,
     name: Any,
     raw_price: Any,
     raw_change: Any,
     max_price: float,
+    min_amount: float = DEFAULT_MIN_AMOUNT,
     industry: Any = "未知",
     raw_amount: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Validate and normalize a candidate stock entry, or return None to skip."""
     code = _normalize_code(raw_code)
     if not code.startswith(SH_SZ_PREFIXES) or len(code) != 6:
+        return None
+
+    name_str = str(name or "").strip()
+    if _is_excluded_name(name_str):
         return None
 
     price = _to_float(raw_price)
@@ -99,7 +113,7 @@ def _build_candidate(
 
     if raw_amount is not None:
         amount = _to_float(raw_amount)
-        if amount is None or amount <= 0:
+        if amount is None or amount <= 0 or amount < min_amount:
             return None
 
     ind_str = str(industry or "").strip() or "未知"
@@ -108,7 +122,7 @@ def _build_candidate(
 
     return {
         "code": code,
-        "name": str(name or "").strip(),
+        "name": name_str,
         "price": price,
         "change": change,
         "industry": ind_str,
@@ -203,6 +217,7 @@ def enrich_industries_via_baostock(candidates: List[Dict[str, Any]]) -> None:
 
 def fetch_candidates_via_sina_api(
     max_price: float,
+    min_amount: float = DEFAULT_MIN_AMOUNT,
     max_pages: int = SINA_MAX_PAGES,
 ) -> List[Dict[str, Any]]:
     """Fetch top-gaining Shanghai & Shenzhen A-shares via Sina Finance public JSON API."""
@@ -226,6 +241,7 @@ def fetch_candidates_via_sina_api(
                 raw_price=row.get("trade"),
                 raw_change=row.get("changepercent"),
                 max_price=max_price,
+                min_amount=min_amount,
                 raw_amount=row.get("amount"),
             )
             if item is not None and item["code"] not in seen_codes:
@@ -243,7 +259,10 @@ def fetch_candidates_via_sina_api(
     return candidates
 
 
-def fetch_candidates_via_akshare_sina(max_price: float) -> List[Dict[str, Any]]:
+def fetch_candidates_via_akshare_sina(
+    max_price: float,
+    min_amount: float = DEFAULT_MIN_AMOUNT,
+) -> List[Dict[str, Any]]:
     """Fetch top-gaining Shanghai & Shenzhen A-shares via akshare's Sina quote endpoint."""
     import akshare as ak  # Lazy import so standalone environments without akshare still work
 
@@ -266,6 +285,7 @@ def fetch_candidates_via_akshare_sina(max_price: float) -> List[Dict[str, Any]]:
             raw_price=price,
             raw_change=change,
             max_price=max_price,
+            min_amount=min_amount,
             raw_amount=row.get("成交额"),
         )
         if item is not None:
@@ -278,7 +298,10 @@ def fetch_candidates_via_akshare_sina(max_price: float) -> List[Dict[str, Any]]:
     return candidates
 
 
-def fetch_candidates_via_tencent(max_price: float) -> List[Dict[str, Any]]:
+def fetch_candidates_via_tencent(
+    max_price: float,
+    min_amount: float = DEFAULT_MIN_AMOUNT,
+) -> List[Dict[str, Any]]:
     """Fetch SH/SZ candidates via Tencent batch quotes (qt.gtimg.cn) + Baostock list."""
     import requests
 
@@ -313,14 +336,17 @@ def fetch_candidates_via_tencent(max_price: float) -> List[Dict[str, Any]]:
                 if len(fields) < 38:
                     continue
                 code = _normalize_code(fields[2])
+                amount_wan = _to_float(fields[37])
+                amount_yuan = amount_wan * 10_000.0 if amount_wan is not None else None
                 item = _build_candidate(
                     raw_code=code,
                     name=fields[1],
                     raw_price=fields[3],
                     raw_change=fields[32],
                     max_price=max_price,
+                    min_amount=min_amount,
                     industry=industry_map.get(code, "未知"),
-                    raw_amount=fields[37],
+                    raw_amount=amount_yuan,
                 )
                 if item is not None:
                     candidates.append(item)
@@ -332,7 +358,10 @@ def fetch_candidates_via_tencent(max_price: float) -> List[Dict[str, Any]]:
     return candidates
 
 
-def fetch_candidates_via_pytdx(max_price: float) -> List[Dict[str, Any]]:
+def fetch_candidates_via_pytdx(
+    max_price: float,
+    min_amount: float = DEFAULT_MIN_AMOUNT,
+) -> List[Dict[str, Any]]:
     """Fetch SH/SZ candidates directly via free Tongdaxin (pytdx) TCP quote servers."""
     from pytdx.hq import TdxHq_API
 
@@ -388,6 +417,7 @@ def fetch_candidates_via_pytdx(max_price: float) -> List[Dict[str, Any]]:
                     raw_price=price,
                     raw_change=change,
                     max_price=max_price,
+                    min_amount=min_amount,
                     raw_amount=quote.get("amount"),
                 )
                 if item is not None:
@@ -405,9 +435,13 @@ def fetch_candidates_via_pytdx(max_price: float) -> List[Dict[str, Any]]:
             pass
 
 
-def fetch_candidates(max_price: float, source: str = "auto") -> List[Dict[str, Any]]:
+def fetch_candidates(
+    max_price: float,
+    min_amount: float = DEFAULT_MIN_AMOUNT,
+    source: str = "auto",
+) -> List[Dict[str, Any]]:
     """Fetch candidates across free non-Eastmoney sources with industry enrichment."""
-    all_sources: Dict[str, tuple[str, Callable[[float], List[Dict[str, Any]]], bool]] = {
+    all_sources: Dict[str, tuple[str, Callable[[float, float], List[Dict[str, Any]]], bool]] = {
         "sina": ("Sina JSON API", fetch_candidates_via_sina_api, True),
         "akshare": ("AkShare Sina", fetch_candidates_via_akshare_sina, True),
         "tencent": ("Tencent qt.gtimg.cn", fetch_candidates_via_tencent, False),
@@ -419,7 +453,7 @@ def fetch_candidates(max_price: float, source: str = "auto") -> List[Dict[str, A
     for key in order:
         source_name, fetcher, needs_industry = all_sources[key]
         try:
-            candidates = fetcher(max_price)
+            candidates = fetcher(max_price, min_amount)
             if not candidates:
                 raise RuntimeError("no matching candidates")
             if needs_industry:
@@ -503,6 +537,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         description="Pick top Shanghai/Shenzhen gainers under max price by industry and update STOCK_LIST."
     )
     parser.add_argument("--max-price", type=float, default=DEFAULT_MAX_PRICE)
+    parser.add_argument(
+        "--min-amount",
+        type=float,
+        default=DEFAULT_MIN_AMOUNT,
+        help="Minimum turnover amount in RMB yuan (default: 30000000).",
+    )
     parser.add_argument("--top-n", type=int, default=DEFAULT_TOP_N)
     parser.add_argument("--repo", default=REPO)
     parser.add_argument("--force", action="store_true", help="Run even on weekends.")
@@ -529,13 +569,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger.info("Weekend detected; skipping stock list update")
         return 0
 
-    candidates = fetch_candidates(max_price=args.max_price, source=args.source)
+    candidates = fetch_candidates(
+        max_price=args.max_price,
+        min_amount=args.min_amount,
+        source=args.source,
+    )
     selected = select_top_by_industry(candidates, top_n=args.top_n)
     if len(selected) < min(3, args.top_n):
         logger.error("Too few stocks selected (%d); aborting update", len(selected))
         return 1
 
-    print(f"Selected {len(selected)} stocks (SH+SZ, price <= {args.max_price:.2f}, deduplicated by industry):")
+    print(
+        f"Selected {len(selected)} stocks (SH+SZ, price <= {args.max_price:.2f}, "
+        f"amount >= {args.min_amount / 1e4:.0f}万, non-ST/new, deduplicated by industry):"
+    )
     for idx, stock in enumerate(selected, 1):
         print(
             f"  {idx:2d}. {stock['code']} {stock['name']} "
